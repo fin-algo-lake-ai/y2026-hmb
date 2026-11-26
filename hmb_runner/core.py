@@ -265,6 +265,10 @@ def _parse_session(path):
                     "duration_sec": round(dur / 1000, 1) if dur is not None else None,
                     "api_sec": None,
                     "cost_usd": None,
+                    # zcode эти поля в лог не отдаёт
+                    "ttft_ms": None,
+                    "inference_geo": None,
+                    "speed": None,
                     "usage": {
                         "input_tokens": u.get("inputTokens"),
                         "output_tokens": u.get("outputTokens", None) or None,
@@ -287,6 +291,11 @@ def _parse_session(path):
                 "duration_sec": round(dur / 1000, 1) if dur is not None else None,
                 "api_sec": round(api / 1000, 1) if api is not None else None,
                 "cost_usd": obj.get("total_cost_usd"),
+                # ttft_ms — время до первого токенa (финальное событие result);
+                # inference_geo / speed — гео и режим инференса из usage
+                "ttft_ms": obj.get("ttft_ms"),
+                "inference_geo": (obj.get("usage") or {}).get("inference_geo"),
+                "speed": (obj.get("usage") or {}).get("speed"),
                 "usage": obj.get("usage"),
                 "terminal_reason": obj.get("terminal_reason"),
                 "result_excerpt": (obj.get("result") or "").strip()[:300] or None,
@@ -304,7 +313,9 @@ def run_cli_agent(cfg, ws, model=None, timeout_min=None, agent="claude"):
     Полный stream-json лог пишется в <ws>/.hmb-session.jsonl (артефакт прогона).
     Разрешения не запрашиваются ни в одном варианте — вызывающий код обязан до
     этого показать WARNING (см. run_cli_task).
-    Возвращает (metrics, timed_out).
+    Возвращает (metrics, timed_out, hmb_sec) — hmb_sec это собственный замер
+    runner'а (time.monotonic до/после subprocess.run), попадает в метаданные
+    workspace и в журнал (колонка hmb_sec).
     """
     if agent == "zcode":
         prompt = (ws / "_prompt.txt").read_text(encoding="utf-8")
@@ -363,7 +374,7 @@ def run_cli_agent(cfg, ws, model=None, timeout_min=None, agent="claude"):
         metrics["duration_sec"] = round(wall_sec, 1)
     if timed_out:
         metrics["timed_out"] = True
-    return metrics, timed_out
+    return metrics, timed_out, round(wall_sec, 1)
 
 
 def run_cli_task(task_id, model=None, notes=None, timeout_min=None,
@@ -409,13 +420,20 @@ def run_cli_task(task_id, model=None, notes=None, timeout_min=None,
     print()
     usage_checkpoint()
 
-    metrics, timed_out = run_cli_agent(cfg, ws, model=model,
-                                       timeout_min=timeout_min, agent=agent)
+    metrics, timed_out, hmb_sec = run_cli_agent(cfg, ws, model=model,
+                                                timeout_min=timeout_min,
+                                                agent=agent)
+    # собственный замер runner'а — в метаданные workspace (verify возьмёт оттуда,
+    # в т.ч. при отдельном запуске `verify` после прогона)
+    meta["hmb_sec"] = hmb_sec
+    (ws / RUN_META_FILE).write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     print()
     if metrics.get("num_turns") is not None:
         print(f"агент: {metrics['num_turns']} шагов, "
               f"{metrics.get('duration_sec')} с, "
               f"terminal_reason={metrics.get('terminal_reason')}")
+    print(f"время (замер runner'а): {hmb_sec} с")
     model = model or metrics.get("model")  # zcode: модель из лога сессии
     return verify_task(task_id, workspace=str(ws), notes=notes, model=model,
                        record=record, metrics=metrics)
@@ -514,7 +532,7 @@ def write_excel_report(rec, checks, details):
                           f"-{rec['task_id']}.xlsx")
 
     versions = rec.get("versions") or {}
-    dur = rec.get("duration_sec")
+    dur = rec.get("hmb_sec")
     wb = Workbook()
     ws = wb.active
     ws.title = "Статистика"
@@ -551,7 +569,10 @@ def write_excel_report(rec, checks, details):
              f"{usage.get('input_tokens', 0)} / {usage.get('output_tokens', 0)} "
              f"({usage.get('cache_read_input_tokens', 0)} / "
              f"{usage.get('cache_creation_input_tokens', 0)})"),
-            ("стоимость (usd)", m.get("cost_usd")),
+                        ("стоимость (usd)", m.get("cost_usd")),
+            ("ttft_ms / inference_geo / speed",
+             "%s / %s / %s" % (m.get("ttft_ms"), m.get("inference_geo"),
+                               m.get("speed"))),
             ("terminal_reason", m.get("terminal_reason")),
             ("timed_out", bool(m.get("timed_out"))),
             ("session_id", m.get("session_id")),
@@ -602,9 +623,10 @@ def write_excel_report(rec, checks, details):
 
 # Колонки журнала, которые код пишет сам (раскладка по заголовкам в append_journal).
 JOURNAL_COLS = ["ts_utc", "mode", "task_id", "category", "scoring", "score",
-                "passed", "duration_sec", "model", "extension", "vscode", "cli",
+                "passed", "hmb_sec", "model", "extension", "vscode", "cli",
                 "python", "notes", "host", "workspace", "verifier_suspect",
-                "num_turns", "agent_sec", "api_sec", "cost_usd",
+                "num_turns", "agent_sec", "api_sec", "ttft_ms", "inference_geo",
+                "speed", "cost_usd",
                 "terminal_reason", "session_id"]
 
 # Ручные колонки журнала — заполняет оператор, код в них не пишет; список нужен
@@ -627,7 +649,8 @@ def _new_journal_book():
     widths = {"A": 20, "B": 7, "C": 22, "D": 9, "E": 8, "F": 7, "G": 8,
               "H": 12, "I": 15, "J": 12, "K": 12, "L": 18, "M": 10, "N": 9,
               "O": 8, "P": 20, "Q": 8, "R": 30, "S": 60, "T": 9, "U": 9,
-              "V": 10, "W": 8, "X": 10, "Y": 16, "Z": 38}
+              "V": 9, "W": 8, "X": 10, "Y": 16, "Z": 38,
+              "AA": 10, "AB": 16, "AC": 38}
     for col, w in widths.items():
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "A2"
@@ -663,7 +686,7 @@ def append_journal(rec):
         "scoring": rec.get("scoring"),
         "score": rec.get("score"),
         "passed": rec.get("passed"),
-        "duration_sec": rec.get("duration_sec"),
+        "hmb_sec": rec.get("hmb_sec"),
         "model": rec.get("model") or versions.get("model"),
         "extension": versions.get("extension"),
         "vscode": versions.get("vscode"),
@@ -676,6 +699,9 @@ def append_journal(rec):
         "num_turns": m.get("num_turns"),
         "agent_sec": m.get("duration_sec"),
         "api_sec": m.get("api_sec"),
+        "ttft_ms": m.get("ttft_ms"),
+        "inference_geo": m.get("inference_geo"),
+        "speed": m.get("speed"),
         "cost_usd": m.get("cost_usd"),
         "terminal_reason": m.get("terminal_reason"),
         "session_id": m.get("session_id"),
@@ -739,6 +765,7 @@ def verify_task(task_id, workspace=None, notes=None, model=None, record=True,
     versions = None
     meta_model = None
     host = None
+    meta = {}
     meta_path = ws / RUN_META_FILE
     if meta_path.exists():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -754,12 +781,16 @@ def verify_task(task_id, workspace=None, notes=None, model=None, record=True,
         model = meta_model  # модель из метаданных прогона (run_cli --model)
     # у CLI-прогона точное время агента берём из лога сессии (артефакт workspace)
     metrics = dict(metrics or _parse_session(ws / CLI_SESSION_FILE)) or None
-    duration = None
-    if metrics and metrics.get("duration_sec") is not None:
-        duration = metrics["duration_sec"]
-    elif started:
-        duration = round((datetime.now(timezone.utc)
-                          - datetime.fromisoformat(started)).total_seconds())
+    # hmb_sec — длительность прогона: у cli — собственный замер runner'а
+    # (time.monotonic до/после subprocess.run, пишется в метаданные workspace
+    # при run_cli); fallback — время агента из лога (старые cli-воркспейсы),
+    # у manual — «от start до verify».
+    hmb_sec = meta.get("hmb_sec")
+    if hmb_sec is None and metrics and metrics.get("duration_sec") is not None:
+        hmb_sec = metrics["duration_sec"]
+    if hmb_sec is None and started:
+        hmb_sec = round((datetime.now(timezone.utc)
+                         - datetime.fromisoformat(started)).total_seconds())
     score, passed, tail, suspect, checks, details = run_verifier(task_dir, cfg, ws)
     rec = {
         "ts_utc": now_utc(),
@@ -770,7 +801,7 @@ def verify_task(task_id, workspace=None, notes=None, model=None, record=True,
         "scoring": (cfg.get("verify") or {}).get("scoring"),
         "score": round(score, 4),
         "passed": passed,
-        "duration_sec": duration,
+        "hmb_sec": hmb_sec,
         "model": model or (versions or {}).get("model"),
         "versions": versions,
         "host": host or host_name(),
@@ -783,8 +814,8 @@ def verify_task(task_id, workspace=None, notes=None, model=None, record=True,
         rec["metrics"] = metrics
     print(("PASS " if passed else "FAIL ") + f"{task_id}  score={rec['score']}  [{rec['scoring']}]"
           + (f"  [{mode}]" if mode != "manual" else ""))
-    if duration is not None:
-        print(f"время: {int(duration) // 60} мин {int(duration) % 60} с")
+    if hmb_sec is not None:
+        print(f"время: {int(hmb_sec) // 60} мин {int(hmb_sec) % 60} с")
     if suspect:
         print("внимание: verifier не смог отработать корректно — записан score=0")
     print()
