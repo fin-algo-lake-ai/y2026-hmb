@@ -17,6 +17,21 @@ MD_MAX_LINES = 50                 # md: вывод длиннее обрезае
 TOOL_COLORS = {"Bash": "#0e7490", "Edit": "#b45309", "Write": "#15803d",
                "Read": "#6d28d9"}
 _PERSISTED_RE = re.compile(r"Full output saved to:\s*(.+?)\s*\n")
+_PERSISTED_SIZE_RE = re.compile(r"Output too large \(([^)]+)\)")
+
+
+def _fmt_size(n):
+    """Человекочитаемый размер: 3193178 -> '3.0 MB'."""
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return ("%d %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (n, unit))
+        n = float(n) / 1024
+    return "%.1f TB" % n
+
+
+def _persisted_size(p):
+    """Размер усечённого вывода: точный из лога или как заявил CLI ('3MB')."""
+    return _fmt_size(p["size"]) if p.get("size") else (p.get("declared") or "?")
 
 
 def _read_events(log_path):
@@ -137,8 +152,10 @@ def _extract(log_path):
     """-> (meta, steps): meta — модель/сессия/метрики финального события,
     steps — [{idx, tool, input, output, is_error, notes_before, thinking_before}].
     Формат определяется по типам событий: dotted-типы (turn.started и т.п.) —
-    zcode; иначе claude code stream-json. Вывод, усечённый CLI (persisted-output),
-    добывается из файла с полным текстом (только claude).
+    zcode; иначе claude code stream-json. Для усечённого CLI вывода
+    (persisted-output) output хранит то, что реально видел модель (превью),
+    а полный текст добывается из tool_use_result того же события либо,
+    в локальном прогоне, из файла с полным текстом (только claude).
     """
     events = _read_events(log_path)
     if any("." in str(e.get("type")) for e in events):
@@ -173,13 +190,36 @@ def _extract(log_path):
                         out = json.dumps(out, ensure_ascii=False, indent=1)
                     persisted = None
                     m = _PERSISTED_RE.search(out or "")
-                    if m:  # вывод усечён CLI; полный текст лежит в файле tool-results
-                        persisted = Path(m.group(1).strip())
-                        try:
-                            out = persisted.read_text(encoding="utf-8", errors="replace")
-                            persisted = None
+                    if m:  # CLI усёк вывод: модели показано превью, полный текст — в tool_use_result
+                        persisted = {"path": m.group(1).strip(),
+                                     "declared": (_PERSISTED_SIZE_RE.search(out) or [None, None])[1],
+                                     "size": None, "full": None, "full_src": None}
+                        tur = e.get("tool_use_result")
+                        if isinstance(tur, dict):
+                            if tur.get("persistedOutputSize"):
+                                persisted["size"] = tur["persistedOutputSize"]
+                            full = tur.get("stdout") or ""
+                            err = tur.get("stderr")
+                            if err:  # stderr до модели в превью не доходил — показываем отдельно
+                                full = (full + "\n[stderr]\n" + err) if full else "[stderr]\n" + err
+                            if full:
+                                persisted["full"] = full
+                                persisted["full_src"] = "log"
+                    if persisted and persisted.get("full") is None:
+                        try:  # локальный прогон: файл с полным текстом доступен
+                            persisted["full"] = Path(persisted["path"]).read_text(
+                                encoding="utf-8", errors="replace")
+                            persisted["full_src"] = "file"
                         except OSError:
                             pass
+                    if persisted and persisted.get("full") is not None:
+                        # tool_use_result.stdout тоже ограничен (~30k символов), поэтому
+                        # из лога часто восстанавливается только начало полного вывода
+                        full = persisted["full"]
+                        persisted["full_size"] = len(full.encode("utf-8", "replace"))
+                        persisted["complete"] = (
+                            persisted["full_src"] == "file"
+                            or bool(persisted.get("size") and persisted["full_size"] >= persisted["size"]))
                     if steps and steps[-1]["output"] is None:
                         steps[-1].update(output=out, is_error=bool(b.get("is_error")),
                                          persisted=persisted)
@@ -233,13 +273,24 @@ def _write_reports(log, out_dir, rec):
 
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # длинные выводы в md уносятся в приложения (в html они целиком)
+    # длинные выводы в md уносятся в приложения; у усечённых CLI шагов туда же
+    # идёт полный вывод (модели показывалось только превью)
     att_dir = out_dir / "attachments"
+    if att_dir.exists():  # прошлая генерация могла оставить файлы с другими именами
+        for old in att_dir.glob("step-*.txt"):
+            old.unlink()
     for s in steps:
         out = s.get("output") or ""
         s["n_lines"] = out.count("\n") + 1
         s["attachment"] = None
-        if s["n_lines"] > MD_MAX_LINES:
+        s["attachment_full"] = None
+        p = s.get("persisted")
+        if p and p.get("full") is not None:
+            att_dir.mkdir(parents=True, exist_ok=True)
+            fn = "step-%02d-full.txt" % s["idx"]
+            _write(att_dir / fn, p["full"])
+            s["attachment_full"] = "attachments/" + fn
+        elif s["n_lines"] > MD_MAX_LINES:
             att_dir.mkdir(exist_ok=True)
             fn = "step-%02d-output.txt" % s["idx"]
             _write(att_dir / fn, out)
@@ -280,11 +331,15 @@ def _write_reports(log, out_dir, rec):
     md += ["| %s | %s |" % (k, v) for k, v in stats]
     md.append("")
     for s in steps:
+        p = s.get("persisted")
+        flag = ""
+        if p:  # CLI усёк вывод: модель видела только превью — это важно для разбора трассы
+            flag = ", усечён CLI: полный вывод %s, модели показано превью" % _persisted_size(p)
         md += ["## Шаг %d — %s" % (s["idx"], s["tool"]), ""]
         for n in s["notes_before"]:
             md += ["> " + n.replace("\n", "\n> "), ""]
         md += ["```", _tool_input(s["tool"], s["input"]), "```", ""]
-        md += ["**Вывод** (%d строк%s):" % (s["n_lines"],
+        md += ["**Вывод** (%d строк%s%s):" % (s["n_lines"], flag,
                 ", ошибка" if s["is_error"] else ""), "", "```text"]
         lines = (s.get("output") or "").splitlines()
         if len(lines) > MD_MAX_LINES:
@@ -293,6 +348,19 @@ def _write_reports(log, out_dir, rec):
         else:
             md += lines
         md += ["```", ""]
+        if p:
+            if s["attachment_full"] and p.get("complete"):
+                md += ["... (полный вывод — %d строк: %s; в контекст модели не попадал)" % (
+                    (p.get("full") or "").count("\n") + 1, s["attachment_full"]), ""]
+            elif s["attachment_full"]:
+                md += ["... (восстановлено только начало полного вывода — %d строк, %s из %s: %s; "
+                       "в контекст модели не попадало, остальное в %s)" % (
+                    (p.get("full") or "").count("\n") + 1,
+                    _fmt_size(p.get("full_size") or 0), _persisted_size(p),
+                    s["attachment_full"], p["path"]), ""]
+            else:
+                md += ["... (полный вывод — %s, сохранён CLI в %s; с этой машины недоступен)" % (
+                    _persisted_size(p), p["path"]), ""]
     if meta.get("final_notes"):
         md += ["## Итог агента", "", "\n\n".join(meta["final_notes"]), ""]
     _write(out_dir / "trace.md", "\n".join(md))
@@ -338,9 +406,29 @@ pre{background:var(--codebg);color:var(--code);padding:10px;border-radius:6px;ov
                         'color:var(--mut)">thinking</summary><div class="note">%s</div></details>'
                         % esc(th))
         body.append("<pre>%s</pre>" % esc(_tool_input(s["tool"], s["input"])))
-        body.append('<p class="meta">вывод: %d строк%s</p>' % (
-            s["n_lines"], " · ОШИБКА" if s["is_error"] else ""))
+        p = s.get("persisted")
+        meta_line = "вывод: %d строк%s" % (s["n_lines"], " · ОШИБКА" if s["is_error"] else "")
+        if p:
+            meta_line += ' · <b>усечён CLI</b>: полный вывод %s, модели показано только превью' % esc(
+                _persisted_size(p))
+        body.append('<p class="meta">%s</p>' % meta_line)
         body.append("<pre>%s</pre>" % esc(s.get("output") or ""))
+        if p:
+            if p.get("full") is not None and p.get("complete"):
+                body.append('<details style="margin:4px 0"><summary style="font-weight:400;'
+                            'color:var(--mut)">полный вывод — %d строк (в контекст модели не '
+                            'попадал)</summary><pre>%s</pre></details>'
+                            % ((p["full"].count("\n") + 1), esc(p["full"])))
+            elif p.get("full") is not None:
+                body.append('<details style="margin:4px 0"><summary style="font-weight:400;'
+                            'color:var(--mut)">начало полного вывода — %d строк, %s из %s '
+                            '(в контекст модели не попадало; остальное в <code>%s</code>)'
+                            '</summary><pre>%s</pre></details>'
+                            % ((p["full"].count("\n") + 1), esc(_fmt_size(p.get("full_size") or 0)),
+                               esc(_persisted_size(p)), esc(p["path"]), esc(p["full"])))
+            else:
+                body.append('<p class="meta">полный вывод сохранён CLI в <code>%s</code> — '
+                            'с этой машины недоступен</p>' % esc(p["path"]))
         badge = '<span class="badge badge-err">ошибка</span>' if s["is_error"] else ""
         parts.append('<details class="%s"><summary><span class="badge" style="background:%s">%s'
                      '</span> Шаг %d %s<span class="meta">%s</span></summary><div class="body">%s'
