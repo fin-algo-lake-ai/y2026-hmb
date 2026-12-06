@@ -148,11 +148,78 @@ def _extract_zcode(events):
     return meta, steps
 
 
+def _extract_opencode(events):
+    """Разбор opencode stream-json (`opencode run --format json`).
+
+    -> (meta, steps): та же структура, что у claude/zcode-веток.
+    События {type, timestamp, sessionID, part}: шаги — из tool_use (part.state,
+    статус completed/error), тексты — из text/reasoning (part.text); метрики —
+    из step_finish (токены последнего шага, cost суммируется) и timestamps.
+    """
+    meta, steps = {}, []
+    notes, thinking = [], []
+    t_first = t_last = None
+    cost = 0.0
+    errors = []
+    result = {}
+    for e in events:
+        ts = e.get("timestamp")
+        if ts:
+            if t_first is None:
+                t_first = ts
+            t_last = ts
+        meta.setdefault("session_id", e.get("sessionID"))
+        t = e.get("type")
+        if t == "tool_use":
+            part = e.get("part") or {}
+            state = part.get("state") or {}
+            out = state.get("output")
+            if not isinstance(out, str):
+                out = json.dumps(out, ensure_ascii=False, indent=1) if out is not None else ""
+            steps.append({"idx": len(steps) + 1, "tool": part.get("tool"),
+                          "input": state.get("input") or {}, "output": out,
+                          "is_error": state.get("status") == "error",
+                          "persisted": None,
+                          "notes_before": notes, "thinking_before": thinking})
+            notes, thinking = [], []
+        elif t in ("text", "reasoning"):
+            txt = ((e.get("part") or {}).get("text") or "").strip()
+            if txt:
+                (notes if t == "text" else thinking).append(txt)
+        elif t == "step_finish":
+            part = e.get("part") or {}
+            tok = part.get("tokens") or {}
+            cache = tok.get("cache") or {}
+            result["usage"] = {
+                "input_tokens": tok.get("input"),
+                "output_tokens": tok.get("output"),
+                "cache_read_input_tokens": cache.get("read"),
+                "cache_creation_input_tokens": cache.get("write"),
+            }
+            if part.get("cost") is not None:
+                cost += part["cost"]
+            result["num_turns"] = result.get("num_turns", 0) + 1
+        elif t == "error":
+            err = e.get("error") or {}
+            errors.append(err.get("data", {}).get("message") or err.get("name") or str(err))
+    if t_first and t_last and t_last >= t_first:
+        result["duration_ms"] = t_last - t_first
+    result["total_cost_usd"] = round(cost, 4) if cost else None
+    result["is_error"] = bool(errors)
+    result["terminal_reason"] = errors[-1] if errors else None
+    meta["result"] = result
+    meta["result_text"] = notes[-1] if notes else ""
+    if notes:
+        meta["final_notes"] = notes
+    return meta, steps
+
+
 def _extract(log_path):
     """-> (meta, steps): meta — модель/сессия/метрики финального события,
     steps — [{idx, tool, input, output, is_error, notes_before, thinking_before}].
     Формат определяется по типам событий: dotted-типы (turn.started и т.п.) —
-    zcode; иначе claude code stream-json. Для усечённого CLI вывода
+    zcode; события с типами step_start/step_finish/tool_use (у каждого есть part) —
+    opencode; иначе claude code stream-json. Для усечённого CLI вывода
     (persisted-output) output хранит то, что реально видел модель (превью),
     а полный текст добывается из tool_use_result того же события либо,
     в локальном прогоне, из файла с полным текстом (только claude).
@@ -160,6 +227,8 @@ def _extract(log_path):
     events = _read_events(log_path)
     if any("." in str(e.get("type")) for e in events):
         return _extract_zcode(events)
+    if any(e.get("type") in ("step_start", "step_finish", "tool_use") for e in events):
+        return _extract_opencode(events)
     meta, steps, notes, thinking = {}, [], [], []
     for e in events:
         t = e.get("type")
@@ -310,6 +379,8 @@ def _write_reports(log, out_dir, rec):
             yield "ZCode", "%s%s" % (versions.get("zcode_cli"),
                                      ", модель %s" % versions["zcode_model"]
                                      if versions.get("zcode_model") else "")
+        if versions.get("opencode_cli"):
+            yield "OpenCode", versions.get("opencode_cli")
         yield "Session", res.get("session_id") or meta.get("session_id")
         yield "Шаги / ходы", "%d / %s" % (len(steps), res.get("num_turns"))
         dur = _fmt_duration(res.get("duration_ms"))

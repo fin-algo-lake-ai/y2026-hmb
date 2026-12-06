@@ -41,7 +41,7 @@ python -m hmb_runner verify <task-id>      # проверит свежайший
 # Зафиксировать токены перед стартом, подготовить таймер
 # Запустить (вместе с таймером), дождаться завершения
 
-python -m hmb_runner run_cli <task-id> [--agent claude|zcode] [--model <model>] [--timeout-min N]
+python -m hmb_runner run_cli <task-id> [--agent claude|zcode|opencode] [--model <model>] [--timeout-min N]
 ```
 
 Разворачивает чистый workspace и запускает в нём headless-агента с промптом
@@ -57,6 +57,12 @@ python -m hmb_runner run_cli <task-id> [--agent claude|zcode] [--model <model>] 
   ZCode (`/model`, `/effort`) и вместе с версией zcode фиксируются в
   метаданных прогона; фактическая модель каждого прогона берётся из лога
   сессии (`turn.started → modelSelection`).
+- `--agent opencode`: `opencode run --format json --auto --thinking`,
+  промпт подаётся через stdin. Права (shell, запись файлов) авто-подтверждаются
+  флагом `--auto` — без него headless-режим вообще отклоняет любые разрешения.
+  `--model` поддерживается в формате `provider/model`; без него берётся модель
+  из глобального конфига opencode (фактическая модель фиксируется в метаданных
+  прогона; opencode её в JSON-события не пишет).
 
 > **WARNING**: с `--dangerously-skip-permissions` подтверждения не запрашиваются —
 > shell-команды и запись файлов выполняются свободно. Runner печатает это

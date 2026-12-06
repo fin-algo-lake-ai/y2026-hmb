@@ -27,11 +27,13 @@ def main():
                    help="пересоздать workspace, даже если он уже есть")
 
     p = sub.add_parser("run_cli", help="автоматический прогон: headless-агент "
-                                       "(`claude -p` / `zcode -p`) + verifier + журнал")
+                                       "(`claude -p` / `zcode -p` / `opencode run`) "
+                                       "+ verifier + журнал")
     p.add_argument("task_id")
-    p.add_argument("--agent", choices=["claude", "zcode"], default="claude",
+    p.add_argument("--agent", choices=["claude", "zcode", "opencode"], default="claude",
                    help="headless-агент (по умолчанию claude; zcode — Z.ai GLM, "
-                        "модель/effort фиксируются в самом ZCode, /model)")
+                        "модель/effort фиксируются в самом ZCode, /model; "
+                        "opencode — SST opencode, модель из --model или его конфига)")
     p.add_argument("--model", help="модель для агента (иначе модель по умолчанию CLI; "
                                    "для zcode не поддерживается)")
     p.add_argument("--notes", help="заметка к прогону")

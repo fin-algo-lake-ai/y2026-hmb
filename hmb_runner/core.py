@@ -24,6 +24,22 @@ WS_NAME_RE = re.compile(r"^(\d{8}T\d{6})-(.+)$")
 ZCODE_PROVIDER_CONFIG = Path.home() / ".zcode" / "v2" / "provider_config.json"
 ZCODE_CJS = (Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
              / "Programs" / "ZCode" / "resources" / "glm" / "zcode.cjs")
+OPENCODE_CONFIG = Path(os.environ.get("OPENCODE_CONFIG")
+                       or Path.home() / ".config" / "opencode" / "opencode.json")
+
+
+def opencode_default_model():
+    """Модель по умолчанию opencode — ключ "model" глобального конфига
+    ("provider/model"; путь переопределяется переменной OPENCODE_CONFIG).
+
+    Возвращает строку или None, если не задана.
+    """
+    try:
+        cfg = json.loads(OPENCODE_CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    m = cfg.get("model")
+    return str(m) if m else None
 
 
 def zcode_default_model():
@@ -110,7 +126,7 @@ def _run(cmdline, timeout=20):
 
 
 def snapshot_versions():
-    """Снимок версий: расширение / VSCode / CLI (claude, zcode) / python."""
+    """Снимок версий: расширение / VSCode / CLI (claude, zcode, opencode) / python."""
     ext_ver = None
     for ln in _run(["code", "--list-extensions", "--show-versions"]) or []:
         if ln.lower().startswith(EXTENSION_ID.lower() + "@"):
@@ -130,6 +146,12 @@ def snapshot_versions():
         zm = zcode_default_model()
         if zm:
             versions["zcode_model"] = zm
+    oc = _run(["opencode", "--version"])
+    if oc:
+        versions["opencode_cli"] = oc[0]
+        om = opencode_default_model()
+        if om:
+            versions["opencode_model"] = om
     return versions
 
 
@@ -227,6 +249,7 @@ def _parse_session(path):
     if not path.exists():
         return metrics
     zc = {}  # накопитель zcode: модель/длительность/статус из turn.*
+    oc = {}  # накопитель opencode: счётчики из step_finish/text/error
     for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
         ln = ln.strip()
         if not ln:
@@ -252,6 +275,37 @@ def _parse_session(path):
                       num_turns=p.get("historyRoundCount"),
                       terminal_reason=p.get("resultType"),
                       is_error=p.get("resultType") not in (None, "success"))
+        elif t in ("step_start", "step_finish", "tool_use", "text", "reasoning", "error"):
+            # opencode (`opencode run --format json`): события {type, timestamp,
+            # sessionID, part}; типы не пересекаются с claude/zcode
+            oc["session_id"] = obj.get("sessionID") or oc.get("session_id")
+            ts = obj.get("timestamp")
+            if ts:
+                if oc.get("t_first") is None:
+                    oc["t_first"] = ts
+                oc["t_last"] = ts
+            if t == "step_finish":
+                oc["num_turns"] = oc.get("num_turns", 0) + 1
+                p = obj.get("part") or {}
+                tok = p.get("tokens") or {}
+                cache = tok.get("cache") or {}
+                oc["usage"] = {  # токены последнего шага (у opencode токены считаются на сообщение)
+                    "input_tokens": tok.get("input"),
+                    "output_tokens": tok.get("output"),
+                    "cache_read_input_tokens": cache.get("read"),
+                    "cache_creation_input_tokens": cache.get("write"),
+                }
+                if p.get("cost") is not None:
+                    oc["cost_usd"] = round((oc.get("cost_usd") or 0) + p["cost"], 4)
+            elif t == "text":
+                txt = ((obj.get("part") or {}).get("text") or "").strip()
+                if txt:
+                    oc["result_text"] = txt
+            elif t == "error":
+                err = obj.get("error") or {}
+                oc["terminal_reason"] = ((err.get("data") or {}).get("message")
+                                         or err.get("name") or str(err))
+                oc["is_error"] = True
         elif t == "result":
             u = obj.get("usage") or {}
             if "modelRequestCount" in u:  # zcode
@@ -300,6 +354,29 @@ def _parse_session(path):
                 "terminal_reason": obj.get("terminal_reason"),
                 "result_excerpt": (obj.get("result") or "").strip()[:300] or None,
             }
+    if not metrics and oc.get("session_id"):
+        # opencode: финального result-события нет — metrics собираются из
+        # накопителя (длительность — по timestamps первого/последнего события)
+        dur = None
+        if oc.get("t_first") and oc.get("t_last") and oc["t_last"] >= oc["t_first"]:
+            dur = round((oc["t_last"] - oc["t_first"]) / 1000, 1)
+        metrics = {
+            "session_id": oc["session_id"],
+            "subtype": None,
+            "is_error": oc.get("is_error", False),
+            "num_turns": oc.get("num_turns"),
+            "duration_sec": dur,
+            "api_sec": None,
+            "cost_usd": oc.get("cost_usd"),
+            # opencode в события json их не отдаёт
+            "ttft_ms": None,
+            "inference_geo": None,
+            "speed": None,
+            "usage": oc.get("usage") or {},
+            "terminal_reason": oc.get("terminal_reason"),
+            "model": None,  # модель в события json не включает — из --model/конфига
+            "result_excerpt": (oc.get("result_text") or "")[:300] or None,
+        }
     return metrics
 
 
@@ -309,8 +386,11 @@ def run_cli_agent(cfg, ws, model=None, timeout_min=None, agent="claude"):
     agent: "claude" — `claude -p`, промпт через stdin, права не запрашиваются
     (--dangerously-skip-permissions); "zcode" — `zcode -p "<промпт>"`, промпт
     аргументом, --mode yolo (дефолт для -p), флага --model нет — модель из
-    конфига ZCode, фактическая попадает в лог (turn.started → modelSelection).
-    Полный stream-json лог пишется в <ws>/.hmb-session.jsonl (артефакт прогона).
+    конфига ZCode, фактическая попадает в лог (turn.started → modelSelection);
+    "opencode" — `opencode run --format json --auto --thinking`, промпт через
+    stdin, --model "provider/model" поддерживается (иначе модель из конфига
+    opencode, фиксируется в метаданных прогона). Полный лог пишется в
+    <ws>/.hmb-session.jsonl (артефакт прогона).
     Разрешения не запрашиваются ни в одном варианте — вызывающий код обязан до
     этого показать WARNING (см. run_cli_task).
     Возвращает (metrics, timed_out, hmb_sec) — hmb_sec это собственный замер
@@ -333,6 +413,14 @@ def run_cli_agent(cfg, ws, model=None, timeout_min=None, agent="claude"):
         cmdline = base + ["-p", prompt,
                           "--output-format", "stream-json", "--verbose"]
         stdin_src = subprocess.DEVNULL
+    elif agent == "opencode":
+        exe = shutil.which("opencode")
+        if not exe:
+            die("CLI не найден: opencode (проверь `python -m hmb_runner snapshot`)")
+        cmdline = [exe, "run", "--format", "json", "--auto", "--thinking"]
+        if model:
+            cmdline += ["--model", model]
+        stdin_src = None  # промпт уходит через stdin (fin ниже)
     else:
         exe = shutil.which("claude")
         if not exe:
@@ -393,6 +481,9 @@ def run_cli_task(task_id, model=None, notes=None, timeout_min=None,
                 f"в самом ZCode (/model, /effort); сейчас там: "
                 f"{zcode_default_model() or 'не задана'}")
         # фактическая модель будет взята из лога сессии после прогона
+    elif agent == "opencode":
+        if not model:
+            model = opencode_default_model()  # фиксируем модель в метаданных прогона
     meta = {"task_id": task_id, "started_utc": now_utc(), "host": host_name(),
             "versions": versions, "model": model, "mode": "cli", "agent": agent}
     (ws / RUN_META_FILE).write_text(
@@ -406,13 +497,17 @@ def run_cli_task(task_id, model=None, notes=None, timeout_min=None,
     print(f"агент     : {agent}")
     print(f"версии    : cli {versions['cli']} | python {versions['python']}"
           + (f" | zcode {versions.get('zcode_cli')}" if agent == "zcode" else "")
+          + (f" | opencode {versions.get('opencode_cli')}" if agent == "opencode" else "")
           + (f" | модель {model}" if model else ""))
     print("=" * 70)
     if agent == "claude":
         print("WARNING: агент запускается с --dangerously-skip-permissions.")
-    else:
+    elif agent == "zcode":
         print("WARNING: агент zcode работает в режиме yolo (дефолт для -p),")
         print("  подтверждения тоже не запрашиваются.")
+    else:  # opencode
+        print("WARNING: агент opencode запускается с --auto — разрешения")
+        print("  (shell, запись файлов) авто-подтверждаются без вопросов.")
     print("  Подтверждения не запрашиваются: shell-команды, запись и удаление")
     print("  файлов выполняются свободно, ограничение — только таймаут задачи.")
     print("  Рекомендуется изоляция (контейнер/VM); workspace:", ws)
