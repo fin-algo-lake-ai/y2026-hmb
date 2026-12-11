@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BTC Market Flow</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <!-- charts: TradingView Lightweight Charts (Apache 2.0, attribution required) -->
+  <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@5.3.0/dist/lightweight-charts.standalone.production.js" charset="utf-8"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">BTC Market Flow <span class="symbol">BTCUSDT</span></div>
+    <div class="cards">
+      <div class="card" id="card-price">
+        <div class="card-label">Price (Perp)</div>
+        <div class="card-value" id="price-value">&ndash;</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Spot CVD 15m</div>
+        <div class="card-value" id="spot-cvd15">&ndash;</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Futures CVD 15m</div>
+        <div class="card-value" id="fut-cvd15">&ndash;</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Open Interest</div>
+        <div class="card-value" id="oi-value">&ndash;</div>
+        <div class="card-sub" id="oi-est"></div>
+      </div>
+      <div class="card">
+        <div class="card-label">OI Change 15m</div>
+        <div class="card-value" id="oi-change">&ndash;</div>
+      </div>
+      <div class="card status-card">
+        <div class="card-label">Connections</div>
+        <div class="chips">
+          <span class="chip" id="chip-spot">SPOT</span>
+          <span class="chip" id="chip-futures">FUT</span>
+          <span class="chip" id="chip-oi">OI</span>
+          <span class="chip" id="chip-liq" title="futures liquidation stream">LIQ</span>
+          <span class="chip" id="chip-errors" title="errors since service start">ERR 0</span>
+          <a class="chip help-btn" href="/static/help.html" target="_blank" rel="noopener"
+             title="Справка: источники данных и индикаторы">?</a>
+        </div>
+      </div>
+    </div>
+    <div class="controls">
+      <div class="ctl-group" id="ctl-range" data-value="24h">
+        <span class="ctl-name">Range</span>
+        <button data-v="1h">1H</button>
+        <button data-v="6h">6H</button>
+        <button data-v="24h" class="active">24H</button>
+        <button data-v="7d">7D</button>
+        <button data-v="30d">30D</button>
+      </div>
+      <div class="ctl-group" id="ctl-interval" data-value="1m">
+        <span class="ctl-name">Candles</span>
+        <button data-v="1m" class="active">1M</button>
+        <button data-v="5m">5M</button>
+        <button data-v="15m">15M</button>
+      </div>
+      <div class="ctl-group" id="ctl-anchor" data-value="daily">
+        <span class="ctl-name">CVD Anchor</span>
+        <button data-v="daily" class="active">Daily</button>
+        <button data-v="continuous">Continuous</button>
+      </div>
+      <div class="ctl-group" id="ctl-display" data-value="line">
+        <span class="ctl-name">Display</span>
+        <button data-v="line" class="active">CVD Line</button>
+        <button data-v="hist">Delta Histogram</button>
+      </div>
+      <div class="ctl-group" id="ctl-oiunit" data-value="btc">
+        <span class="ctl-name">OI Unit</span>
+        <button data-v="btc" class="active">BTC</button>
+        <button data-v="usdt">USDT est</button>
+      </div>
+      <div class="ctl-group" id="ctl-jump">
+        <span class="ctl-name">Jump to</span>
+        <input type="datetime-local" id="jump-input" title="load history starting at this moment">
+        <button id="jump-go">Jump</button>
+        <button id="jump-now">Now</button>
+      </div>
+    </div>
+  </header>
+
+  <div id="warning-banner" class="banner hidden"></div>
+
+  <main>
+    <div class="main-grid">
+      <div class="chart-wrap">
+        <div id="chart"></div>
+        <div id="chart-legend"></div>
+        <div class="draw-toolbar">
+          <button id="draw-v" title="Вертикальная линия (клик по графику; правый клик у линии — удалить)">ⅼ</button>
+          <button id="draw-h" title="Горизонтальная линия (клик по графику; правый клик у линии — удалить)">—</button>
+          <button id="draw-m" title="Измерение: потяните мышью; Esc/клик — убрать">⤡</button>
+          <button id="draw-clear" title="Удалить все линии">✕</button>
+        </div>
+        <button id="autoscale-btn" title="auto-scale all panes and scroll to now">Auto</button>
+      </div>
+      <div class="mchart-wrap">
+        <div id="mchart"></div>
+        <div id="mchart-legend"></div>
+      </div>
+    </div>
+    <div class="footer">
+      <span id="last-update">last update: &ndash;</span>
+      <span id="data-note">charts by <a href="https://www.tradingview.com/" rel="noopener" target="_blank">TradingView</a> Lightweight Charts</span>
+    </div>
+
+    <section class="metrics-grid" id="metrics-panel">
+      <div class="metric-col" id="mx-col-flow"></div>
+      <div class="metric-col" id="mx-col-pos"></div>
+      <div class="metric-col" id="mx-col-events"></div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
