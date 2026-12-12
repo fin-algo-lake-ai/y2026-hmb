@@ -1445,10 +1445,10 @@ function reattachDrawings() {
   if (!state.series) return;
   state_draw.primitives = [];
   // vertical lines + measurement live on primitives attached per pane
+  // (old series were removed in buildSeries, so their primitives are gone)
   for (const [name, isPricePane] of [
     ["candle", true], ["spotCvd", false], ["futCvd", false], ["oi", false],
   ]) {
-    try { state.series[name].detachPrimitive?.(); } catch (_) { /* not attached */ }
     try {
       const prim = makeDrawPrimitive(isPricePane);
       state.series[name].attachPrimitive(prim);
@@ -1467,7 +1467,7 @@ function reattachDrawings() {
   }
 }
 
-function removeHlineNear(x, y) {
+function removeHlineNear(y) {
   const s = state.series ? state.series.candle : null;
   if (!s) return false;
   for (let i = 0; i < state_draw.hlines.length; i++) {
@@ -1569,7 +1569,7 @@ function bindDrawTools() {
 
   chartEl.addEventListener("contextmenu", (e) => {
     const { x, y } = chartPoint(e);
-    if (removeHlineNear(x, y) || removeVlineNear(x)) e.preventDefault();
+    if (removeHlineNear(y) || removeVlineNear(x)) e.preventDefault();
   });
 
   chartEl.addEventListener("mousedown", (e) => {
