@@ -1,6 +1,6 @@
-/* BTC Market Flow dashboard.
+/* Market Flow dashboard.
    One TradingView Lightweight Charts chart, four panes on a shared time scale:
-   1 price (perp candles), 2 spot CVD, 3 futures CVD, 4 open interest.
+   1 price (perp candles), 2 spot X, 3 futures X, 4 demand.
    Panning left past the loaded data fetches older windows from the backend;
    user settings persist in localStorage. */
 "use strict";
@@ -8,8 +8,8 @@
 const COLORS = {
   spot: "#3987e5",
   futures: "#d95926",
-  oi: "#9085e9",
-  oiEst: "#c98500",
+  demand: "#9085e9",
+  demandEst: "#c98500",
   up: "#0ca30c",
   down: "#d03b3b",
   grid: "#2c2c2a",
@@ -22,17 +22,17 @@ const ALLOWED = {
   interval: ["1m", "5m", "15m"],
   anchor: ["daily", "continuous"],
   display: ["line", "hist"],
-  oiUnit: ["btc", "usdt"],
+  demandUnit: ["btc", "usdt"],
 };
 
-// same windows the backend validates against (app/api/routes.py RANGE_MS)
+// same windows the backend validates against (backend RANGE_MS)
 const RANGE_MS = { "1h": 3.6e6, "6h": 21.6e6, "24h": 86.4e6, "7d": 604.8e6, "30d": 2592e6 };
 const INTERVAL_MS = { "1m": 6e4, "5m": 3e5, "15m": 9e5 };
 
 // scroll-back loading (module constants, not operator configuration)
 const SCROLL_LOAD_MARGIN = 50;      // logical bars from the left edge
 const SCROLL_LOAD_COUNTBACK = 2000; // bars fetched per scroll-back step
-const SETTINGS_KEY = "bmfm.settings.v1";
+const SETTINGS_KEY = "dash.settings.v1";
 const METRICS_FETCH_MS = 5000;      // dashboard poll cadence for /api/v1/metrics
 // default pane proportions as stretch factors (price 2x the others)
 const DEFAULT_PANE_FACTORS = [2, 1, 1, 1];
@@ -51,7 +51,7 @@ const state = {
   interval: "1m",
   anchor: "daily",
   display: "line",       // line | hist
-  oiUnit: "btc",         // btc | usdt
+  demandUnit: "btc",         // btc | usdt
   cfgDefaultAnchor: null,
   hist: null,            // trailing window (cards, banner, gap counts)
   live: {},
@@ -59,9 +59,9 @@ const state = {
   lastHistoryAt: null,
   renderError: null,
   errorMessages: null,
-  bars: { spot: new Map(), futures: new Map(), oi: new Map() }, // merged data store
+  bars: { spot: new Map(), futures: new Map(), demand: new Map() }, // merged data store
   chart: null,
-  series: null,          // { candle, spotCvd, futCvd, oi }
+  series: null,          // { candle, spotX, futX, demand }
   seriesMarkers: null,   // LWC v5: markers API from createSeriesMarkers(candle)
   loadingOlder: false,
   historyExhausted: false,
@@ -101,7 +101,7 @@ function saveSettings() {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify({
       v: 1,
       range: state.range, interval: state.interval, anchor: state.anchor,
-      display: state.display, oiUnit: state.oiUnit,
+      display: state.display, demandUnit: state.demandUnit,
       view: view ? { from: view.from, to: view.to } : null,
       panes,
       mpanes,
@@ -135,7 +135,7 @@ function restoreSettings() {
 
 function syncControls() {
   for (const key of Object.keys(ALLOWED)) {
-    const group = $("ctl-" + key.replace("oiUnit", "oiunit"));
+    const group = $("ctl-" + key.replace("demandUnit", "demandunit"));
     if (!group) continue;
     group.querySelectorAll("button").forEach((b) => {
       b.classList.toggle("active", b.dataset.v === state[key]);
@@ -151,11 +151,11 @@ async function loadConfig() {
   try {
     const resp = await fetch("/api/v1/config");
     const cfg = await resp.json();
-    if (cfg.spot_cvd_color) COLORS.spot = cfg.spot_cvd_color;
-    if (cfg.futures_cvd_color) COLORS.futures = cfg.futures_cvd_color;
-    if (cfg.oi_color) COLORS.oi = cfg.oi_color;
-    if (cfg.cvd_default_anchor && ALLOWED.anchor.includes(cfg.cvd_default_anchor)) {
-      state.cfgDefaultAnchor = cfg.cvd_default_anchor;
+    if (cfg.spot_x_color) COLORS.spot = cfg.spot_x_color;
+    if (cfg.futures_x_color) COLORS.futures = cfg.futures_x_color;
+    if (cfg.demand_color) COLORS.demand = cfg.demand_color;
+    if (cfg.x_default_anchor && ALLOWED.anchor.includes(cfg.x_default_anchor)) {
+      state.cfgDefaultAnchor = cfg.x_default_anchor;
     }
   } catch (e) {
     console.warn("config load failed:", e);
@@ -171,18 +171,18 @@ function mergeMarket(mkt, data) {
       open: data.open ? data.open[i] : null, high: data.high ? data.high[i] : null,
       low: data.low ? data.low[i] : null, close: data.close ? data.close[i] : null,
       delta_quote: data.delta_quote ? data.delta_quote[i] : null,
-      cvd_quote: data.cvd_quote ? data.cvd_quote[i] : null,
+      x_quote: data.x_quote ? data.x_quote[i] : null,
     });
   }
 }
 
-function mergeOi(data) {
+function mergeDemand(data) {
   const stepMs = INTERVAL_MS[state.interval];
-  const map = state.bars.oi;
+  const map = state.bars.demand;
   for (let i = 0; i < data.t.length; i++) {
     const t = data.t[i];
-    // live OI polls arrive every ~10s with arbitrary seconds; all series on
-    // the chart share one time scale, so OI must sit on the SAME bar grid
+    // live Demand polls arrive every ~10s with arbitrary seconds; all series on
+    // the chart share one time scale, so Demand must sit on the SAME bar grid
     // as the candles (floor to step) — otherwise every snapshot adds its
     // own slot and the time axis goes non-linear
     const slot = Math.floor(t / stepMs) * stepMs;
@@ -191,8 +191,8 @@ function mergeOi(data) {
     if (!prev || t >= prev.rawT) {
       map.set(slot, {
         rawT: t,
-        base: data.oi_base[i],
-        quote: data.oi_quote_est ? data.oi_quote_est[i] : null,
+        base: data.demand_base[i],
+        quote: data.demand_quote_est ? data.demand_quote_est[i] : null,
       });
     }
   }
@@ -215,7 +215,7 @@ async function fetchTrailing() {
   state.lastHistoryAt = new Date();
   if (data.spot) mergeMarket("spot", data.spot);
   if (data.futures) mergeMarket("futures", data.futures);
-  if (data.oi) mergeOi(data.oi);
+  if (data.demand) mergeDemand(data.demand);
   applyData();
   updateCardsFromHistory();
   updateBanner();
@@ -246,7 +246,7 @@ async function loadOlder() {
     const before = fut.size;
     if (data.futures) mergeMarket("futures", data.futures);
     if (data.spot) mergeMarket("spot", data.spot);
-    if (data.oi) mergeOi(data.oi);
+    if (data.demand) mergeDemand(data.demand);
     if (fut.size === before) {
       state.historyExhausted = true; // backend has nothing older
       return;
@@ -261,7 +261,7 @@ async function loadOlder() {
 
 function resetData() {
   state.loadToken++; // invalidate inflight fetches from the previous settings
-  state.bars = { spot: new Map(), futures: new Map(), oi: new Map() };
+  state.bars = { spot: new Map(), futures: new Map(), demand: new Map() };
   state.mseries = null;
   state.hist = null;
   state.historyExhausted = false;
@@ -364,29 +364,29 @@ function buildSeries() {
     : { lineWidth: 2, priceLineVisible: false, lastValueVisible: false };
 
   state.series = {
-    // pane 0: price + session VWAP overlay
+    // pane 0: price + session SMA overlay
     candle: chart.addSeries(LightweightCharts.CandlestickSeries, {
       upColor: COLORS.up, downColor: COLORS.down,
       borderUpColor: COLORS.up, borderDownColor: COLORS.down,
       wickUpColor: COLORS.up, wickDownColor: COLORS.down,
       priceLineVisible: false,
     }, 0),
-    vwap: chart.addSeries(LightweightCharts.LineSeries, {
+    sma: chart.addSeries(LightweightCharts.LineSeries, {
       color: COLORS.muted, lineWidth: 1,
       priceLineVisible: false, lastValueVisible: false,
       crosshairMarkerVisible: false,
     }, 0),
-    // pane 1: spot CVD (line) / delta histogram
-    spotCvd: chart.addSeries(flowSeriesType, {
+    // pane 1: spot X (line) / delta histogram
+    spotX: chart.addSeries(flowSeriesType, {
       ...flowOptions, color: COLORS.spot,
     }, 1),
-    // pane 2: futures CVD
-    futCvd: chart.addSeries(flowSeriesType, {
+    // pane 2: futures X
+    futX: chart.addSeries(flowSeriesType, {
       ...flowOptions, color: COLORS.futures,
     }, 2),
-    // pane 3: open interest
-    oi: chart.addSeries(LightweightCharts.LineSeries, {
-      lineWidth: 2, color: state.oiUnit === "usdt" ? COLORS.oiEst : COLORS.oi,
+    // pane 3: demand
+    demand: chart.addSeries(LightweightCharts.LineSeries, {
+      lineWidth: 2, color: state.demandUnit === "usdt" ? COLORS.demandEst : COLORS.demand,
       priceLineVisible: false, lastValueVisible: true,
     }, 3),
   };
@@ -424,11 +424,11 @@ function applyDataInner() {
   if (!state.series) return;
   const s = state.series;
 
-  const candles = [], spotCvd = [], futCvd = [];
+  const candles = [], spotX = [], futX = [];
   const futTimes = [...state.bars.futures.keys()].sort((a, b) => a - b);
   const spotMap = state.bars.spot;
   // walk the union timeline of both markets so gaps in one market stay as
-  // whitespace and the CVD of the other keeps its real value
+  // whitespace and the X of the other keeps its real value
   const allTimes = new Set([...futTimes, ...spotMap.keys()]);
   const times = [...allTimes].sort((a, b) => a - b);
   for (const t of times) {
@@ -440,38 +440,38 @@ function applyDataInner() {
       candles.push({ time }); // whitespace keeps the shared time scale dense
     }
     const sp = spotMap.get(t);
-    const spVal = sp ? sp.cvd_quote : null;
+    const spVal = sp ? sp.x_quote : null;
     if (state.display === "hist") {
       const delta = sp ? sp.delta_quote : null;
-      if (delta === null || delta === undefined) spotCvd.push({ time });
-      else spotCvd.push({ time, value: delta, color: delta >= 0 ? COLORS.spot : COLORS.down });
+      if (delta === null || delta === undefined) spotX.push({ time });
+      else spotX.push({ time, value: delta, color: delta >= 0 ? COLORS.spot : COLORS.down });
     } else {
-      if (spVal === null || spVal === undefined) spotCvd.push({ time });
-      else spotCvd.push({ time, value: spVal });
+      if (spVal === null || spVal === undefined) spotX.push({ time });
+      else spotX.push({ time, value: spVal });
     }
     const fu = f;
-    const fuVal = fu ? fu.cvd_quote : null;
+    const fuVal = fu ? fu.x_quote : null;
     if (state.display === "hist") {
       const delta = fu ? fu.delta_quote : null;
-      if (delta === null || delta === undefined) futCvd.push({ time });
-      else futCvd.push({ time, value: delta, color: delta >= 0 ? COLORS.futures : COLORS.down });
+      if (delta === null || delta === undefined) futX.push({ time });
+      else futX.push({ time, value: delta, color: delta >= 0 ? COLORS.futures : COLORS.down });
     } else {
-      if (fuVal === null || fuVal === undefined) futCvd.push({ time });
-      else futCvd.push({ time, value: fuVal });
+      if (fuVal === null || fuVal === undefined) futX.push({ time });
+      else futX.push({ time, value: fuVal });
     }
   }
   s.candle.setData(candles);
   if (state.seriesMarkers) state.seriesMarkers.setMarkers(state.divergenceMarkers || []);
-  s.spotCvd.setData(spotCvd);
-  s.futCvd.setData(futCvd);
+  s.spotX.setData(spotX);
+  s.futX.setData(futX);
 
-  const oi = [...state.bars.oi.keys()].sort((a, b) => a - b)
+  const dem = [...state.bars.demand.keys()].sort((a, b) => a - b)
     .map((t) => {
-      const v = state.bars.oi.get(t);
-      const val = state.oiUnit === "usdt" ? v.quote : v.base;
+      const v = state.bars.demand.get(t);
+      const val = state.demandUnit === "usdt" ? v.quote : v.base;
       return val === null || val === undefined ? { time: msToTime(t) } : { time: msToTime(t), value: val };
     });
-  s.oi.setData(oi);
+  s.demand.setData(dem);
 }
 
 function restoreView() {
@@ -484,11 +484,11 @@ function restoreView() {
 
 function mergedTimeGrid() {
   // LWC's logical index spans the union of ALL series' time points; after
-  // OI slot-snapping that union lives on the bar grid
+  // Demand slot-snapping that union lives on the bar grid
   const all = new Set([
     ...state.bars.futures.keys(),
     ...state.bars.spot.keys(),
-    ...state.bars.oi.keys(),
+    ...state.bars.demand.keys(),
   ]);
   return [...all].sort((a, b) => a - b);
 }
@@ -501,7 +501,7 @@ function jumpTo(ms) {
     if (!data || token !== state.loadToken) return;
     if (data.futures) mergeMarket("futures", data.futures);
     if (data.spot) mergeMarket("spot", data.spot);
-    if (data.oi) mergeOi(data.oi);
+    if (data.demand) mergeDemand(data.demand);
     applyData();
     // scroll by data index: count grid points before the requested moment
     // (logical indices are data positions, not milliseconds)
@@ -522,17 +522,17 @@ function jumpTo(ms) {
 const MLINE_OPTIONS = { lineWidth: 1, priceLineVisible: false, lastValueVisible: false };
 const MCOLORS = {
   takerSpot: COLORS.spot, takerFutures: COLORS.futures,
-  deltaSpread: COLORS.oi, turnover: COLORS.oiEst,
-  funding: "#fab219",
+  deltaSpread: COLORS.demand, turnover: COLORS.demandEst,
+  commission: "#fab219",
   lsGlobal: COLORS.spot, lsTop: COLORS.futures, lsTaker: COLORS.up,
-  rpi: COLORS.oi, liqSell: COLORS.down, liqBuy: COLORS.up,
+  dealer: COLORS.demand, liqSell: COLORS.down, liqBuy: COLORS.up,
 };
 
 function emptyMseries() {
   return {
     takerSpot: new Map(), takerFutures: new Map(),
-    deltaSpread: new Map(), turnover: new Map(), rpi: new Map(), vwap: new Map(),
-    funding: new Map(),
+    deltaSpread: new Map(), turnover: new Map(), dealer: new Map(), sma: new Map(),
+    commission: new Map(),
     lsGlobal: new Map(), lsTop: new Map(), lsTaker: new Map(),
     liq: new Map(),
   };
@@ -581,16 +581,16 @@ function createMetricsChart() {
     takerFutures: add("LineSeries", { color: MCOLORS.takerFutures }, 0),
     // pane 1: delta spread futures - spot
     deltaSpread: add("LineSeries", { color: MCOLORS.deltaSpread }, 1),
-    // pane 2: turnover % of OI
+    // pane 2: turnover % of Demand
     turnover: add("LineSeries", { color: MCOLORS.turnover }, 2),
-    // pane 3: funding %
-    funding: add("LineSeries", { color: MCOLORS.funding }, 3),
-    // pane 4: Binance long/short ratios
+    // pane 3: commission %
+    commission: add("LineSeries", { color: MCOLORS.commission }, 3),
+    // pane 4: exchange long/short ratios
     lsGlobal: add("LineSeries", { color: MCOLORS.lsGlobal }, 4),
     lsTop: add("LineSeries", { color: MCOLORS.lsTop }, 4),
     lsTaker: add("LineSeries", { color: MCOLORS.lsTaker }, 4),
-    // pane 5: dealer (RPI) share
-    rpi: add("LineSeries", { color: MCOLORS.rpi }, 5),
+    // pane 5: dealer share
+    dealer: add("LineSeries", { color: MCOLORS.dealer }, 5),
     // pane 6: liquidations (sell below zero, buy above)
     liqSell: chart.addSeries(LightweightCharts.HistogramSeries, {
       color: MCOLORS.liqSell, priceLineVisible: false, lastValueVisible: false,
@@ -614,7 +614,7 @@ function createMetricsChart() {
 function syncTimeRange(_range, target) {
   if (state.syncingRange || !target) return;
   // sync by TIME, not logical index: the metrics chart's grid includes
-  // funding/LS/liquidation points the main chart doesn't have, so identical
+  // commission/LS/liquidation points the main chart doesn't have, so identical
   // logical ranges would cover different time spans
   state.syncingRange = true;
   try {
@@ -640,9 +640,9 @@ function renderMetricsLegend() {
   $("mchart-legend").innerHTML = [
     ["Спот L/S", MCOLORS.takerSpot], ["Фьюч L/S", MCOLORS.takerFutures],
     ["Δ-спред", MCOLORS.deltaSpread], ["Оборот", MCOLORS.turnover],
-    ["Funding", MCOLORS.funding],
+    ["Commission", MCOLORS.commission],
     ["LS аккаунты", MCOLORS.lsGlobal], ["LS топ", MCOLORS.lsTop], ["LS тейкеры", MCOLORS.lsTaker],
-    ["Дилеры RPI", MCOLORS.rpi], ["Ликв. лонги ↓", MCOLORS.liqSell], ["Ликв. шорты ↑", MCOLORS.liqBuy],
+    ["Дилеры", MCOLORS.dealer], ["Ликв. лонги ↓", MCOLORS.liqSell], ["Ликв. шорты ↑", MCOLORS.liqBuy],
   ].map(([name, color]) =>
     `<span><span class="lg-dot" style="background:${color}"></span>${name}</span>`
   ).join("");
@@ -663,10 +663,10 @@ function mergeMetricSeries(data) {
   mergeStepSeries(m.takerFutures, data.t, data.taker_futures);
   mergeStepSeries(m.deltaSpread, data.t, data.delta_spread);
   mergeStepSeries(m.turnover, data.t, data.turnover);
-  mergeStepSeries(m.rpi, data.t, data.rpi);
-  mergeStepSeries(m.vwap, data.t, data.vwap);
-  for (const [t_ms, rate] of data.funding || []) {
-    if (!m.funding.has(t_ms)) m.funding.set(t_ms, rate * 100); // -> percent
+  mergeStepSeries(m.dealer, data.t, data.dealer);
+  mergeStepSeries(m.sma, data.t, data.sma);
+  for (const [t_ms, rate] of data.commission || []) {
+    if (!m.commission.has(t_ms)) m.commission.set(t_ms, rate * 100); // -> percent
   }
   const lsMap = { global_account: m.lsGlobal, top_position: m.lsTop, taker: m.lsTaker };
   if (data.ls) {
@@ -698,11 +698,11 @@ function applyMetricData() {
   r.takerFutures.setData(mapToLineData(m.takerFutures));
   r.deltaSpread.setData(mapToLineData(m.deltaSpread));
   r.turnover.setData(mapToLineData(m.turnover));
-  r.funding.setData(mapToLineData(m.funding));
+  r.commission.setData(mapToLineData(m.commission));
   r.lsGlobal.setData(mapToLineData(m.lsGlobal));
   r.lsTop.setData(mapToLineData(m.lsTop));
   r.lsTaker.setData(mapToLineData(m.lsTaker));
-  r.rpi.setData(mapToLineData(m.rpi));
+  r.dealer.setData(mapToLineData(m.dealer));
   const liqSell = [], liqBuy = [];
   for (const t of [...m.liq.keys()].sort((a, b) => a - b)) {
     const v = m.liq.get(t);
@@ -712,9 +712,9 @@ function applyMetricData() {
   }
   r.liqSell.setData(liqSell);
   r.liqBuy.setData(liqBuy);
-  // VWAP overlay lives on the main chart's price pane
-  if (state.series && state.series.vwap) {
-    state.series.vwap.setData(mapToLineData(m.vwap));
+  // SMA overlay lives on the main chart's price pane
+  if (state.series && state.series.sma) {
+    state.series.sma.setData(mapToLineData(m.sma));
   }
 }
 
@@ -761,9 +761,9 @@ function fmtCompact(v) {
 function buildLegend() {
   $("chart-legend").innerHTML = [
     ["candle", "Price (Perp)", COLORS.up],
-    ["spot", "Spot CVD", COLORS.spot],
-    ["futures", "Futures CVD", COLORS.futures],
-    ["oi", "OI", state.oiUnit === "usdt" ? COLORS.oiEst : COLORS.oi],
+    ["spot", "Spot X", COLORS.spot],
+    ["futures", "Futures X", COLORS.futures],
+    ["dem", "Demand", state.demandUnit === "usdt" ? COLORS.demandEst : COLORS.demand],
   ].map(([id, name, color]) =>
     `<div class="lg-row"><span class="lg-dot" style="background:${color}"></span>` +
     `<span class="lg-name">${name}</span> <span class="lg-val" id="lg-${id}">–</span></div>`
@@ -775,12 +775,12 @@ function updateLegend() {
   const price = lastOf(state.bars.futures, (b) => b.close);
   $("lg-candle").textContent = price === null ? "–" : fmtCompact(price);
   $("lg-spot").textContent = fmtCompact(lastOf(state.bars.spot, (b) =>
-    state.display === "hist" ? b.delta_quote : b.cvd_quote));
+    state.display === "hist" ? b.delta_quote : b.x_quote));
   $("lg-futures").textContent = fmtCompact(lastOf(state.bars.futures, (b) =>
-    state.display === "hist" ? b.delta_quote : b.cvd_quote));
-  const unit = state.oiUnit === "usdt" ? " USDT" : " BTC";
-  $("lg-oi").textContent = fmtCompact(lastOf(state.bars.oi, (v) =>
-    state.oiUnit === "usdt" ? v.quote : v.base)) + unit;
+    state.display === "hist" ? b.delta_quote : b.x_quote));
+  const unit = state.demandUnit === "usdt" ? " USDT" : " BTC";
+  $("lg-dem").textContent = fmtCompact(lastOf(state.bars.demand, (v) =>
+    state.demandUnit === "usdt" ? v.quote : v.base)) + unit;
 }
 
 function autoScaleAll() {
@@ -807,14 +807,14 @@ function setDelta(el, v, digits = 0) {
 }
 
 function seriesValueAt(map, targetMs) {
-  // last non-null CVD value with t <= targetMs (maps merge out of order,
+  // last non-null X value with t <= targetMs (maps merge out of order,
   // so always sort the keys before scanning)
   let best = null;
   const keys = [...map.keys()].sort((a, b) => a - b);
   for (const t of keys) {
     if (t > targetMs) break;
     const bar = map.get(t);
-    if (bar.cvd_quote !== null && bar.cvd_quote !== undefined) best = bar.cvd_quote;
+    if (bar.x_quote !== null && bar.x_quote !== undefined) best = bar.x_quote;
   }
   return best;
 }
@@ -827,29 +827,29 @@ function updateCardsFromHistory() {
   if (h.spot) {
     const cur = seriesValueAt(state.bars.spot, nowMs);
     const prev = seriesValueAt(state.bars.spot, back15);
-    if (cur !== null && prev !== null) setDelta($("spot-cvd15"), cur - prev, 0);
+    if (cur !== null && prev !== null) setDelta($("spot-x15"), cur - prev, 0);
   }
   if (h.futures) {
     const cur = seriesValueAt(state.bars.futures, nowMs);
     const prev = seriesValueAt(state.bars.futures, back15);
-    if (cur !== null && prev !== null) setDelta($("fut-cvd15"), cur - prev, 0);
+    if (cur !== null && prev !== null) setDelta($("fut-x15"), cur - prev, 0);
   }
-  const oi = h.oi || { t: [], oi_base: [] };
-  if (oi.t.length) {
-    const cur = oi.oi_base[oi.oi_base.length - 1];
-    $("oi-value").textContent = Number(cur).toLocaleString("en-US", { maximumFractionDigits: 0 });
+  const dem = h.demand || { t: [], demand_base: [] };
+  if (dem.t.length) {
+    const cur = dem.demand_base[dem.demand_base.length - 1];
+    $("demand-value").textContent = Number(cur).toLocaleString("en-US", { maximumFractionDigits: 0 });
     // 15m reference: nearest snapshot to now-15m
     let prev = null;
-    for (let i = 0; i < oi.t.length; i++) {
-      if (oi.t[i] >= back15) { prev = oi.oi_base[i]; break; }
+    for (let i = 0; i < dem.t.length; i++) {
+      if (dem.t[i] >= back15) { prev = dem.demand_base[i]; break; }
     }
     if (prev) {
       const pct = ((cur - prev) / prev) * 100;
-      setDelta($("oi-change"), pct, 2);
-      $("oi-change").textContent += "%";
+      setDelta($("demand-change"), pct, 2);
+      $("demand-change").textContent += "%";
     }
-    const est = oi.oi_quote_est[oi.oi_quote_est.length - 1];
-    if (est) $("oi-est").textContent = "≈ " + (est / 1e6).toFixed(2) + "M USDT";
+    const est = dem.demand_quote_est[dem.demand_quote_est.length - 1];
+    if (est) $("demand-est").textContent = "≈ " + (est / 1e6).toFixed(2) + "M USDT";
   }
 }
 
@@ -859,15 +859,15 @@ function updateLiveCards() {
   if (m.futures && m.futures.price !== null && m.futures.price !== undefined) {
     $("price-value").textContent = m.futures.price.toLocaleString("en-US", { maximumFractionDigits: 2 });
   }
-  if (live.oi && live.oi.oi_base) {
-    $("oi-value").textContent = live.oi.oi_base.toLocaleString("en-US", { maximumFractionDigits: 0 });
-    if (live.oi.oi_quote_est) {
-      $("oi-est").textContent = "≈ " + (live.oi.oi_quote_est / 1e6).toFixed(2) + "M USDT";
+  if (live.demand && live.demand.demand_base) {
+    $("demand-value").textContent = live.demand.demand_base.toLocaleString("en-US", { maximumFractionDigits: 0 });
+    if (live.demand.demand_quote_est) {
+      $("demand-est").textContent = "≈ " + (live.demand.demand_quote_est / 1e6).toFixed(2) + "M USDT";
     }
   }
   setChip("chip-spot", m.spot);
   setChip("chip-futures", m.futures);
-  setChipOI(live.oi);
+  setChipDemand(live.demand);
   updateErrorCounter();
   // live price on the legend (falls back to bar close between frames)
   if (m.futures && m.futures.price !== null && m.futures.price !== undefined) {
@@ -885,7 +885,7 @@ function updateErrorCounter() {
       total += live.markets[k].errors_total || 0;
     }
   }
-  if (live.oi && live.oi.errors_total) total += live.oi.errors_total;
+  if (live.demand && live.demand.errors_total) total += live.demand.errors_total;
   const chip = $("chip-errors");
   chip.textContent = "ERR " + total;
   chip.className = "chip" + (total > 0 ? " err" : "");
@@ -907,11 +907,11 @@ function setChip(id, mkt) {
   else { el.className = "chip bad"; }
 }
 
-function setChipOI(oi) {
-  const el = $("chip-oi");
-  if (!oi) { el.className = "chip"; return; }
-  if (oi.status === "running") el.className = "chip ok";
-  else if (oi.status === "error") el.className = "chip bad";
+function setChipDemand(dem) {
+  const el = $("chip-dem");
+  if (!dem) { el.className = "chip"; return; }
+  if (dem.status === "running") el.className = "chip ok";
+  else if (dem.status === "error") el.className = "chip bad";
   else el.className = "chip warn";
 }
 
@@ -1013,7 +1013,7 @@ function renderTakerRatioBlock(mx) {
 }
 
 function renderVelocityBlock(mx) {
-  const cv = mx.cvd_velocity || {};
+  const cv = mx.x_velocity || {};
   const rows = [];
   for (const market of ["spot", "futures"]) {
     for (const w of ["5m", "15m"]) {
@@ -1023,11 +1023,11 @@ function renderVelocityBlock(mx) {
       rows.push(row(`${market === "spot" ? "Спот" : "Фьючерс"} ${w}`, dpm, cls));
     }
   }
-  return block("Скорость CVD (USDT/мин)", rows.join(""));
+  return block("Скорость X (USDT/мин)", rows.join(""));
 }
 
-function renderRpiBlock(mx) {
-  const rp = mx.rpi || {};
+function renderDealerBlock(mx) {
+  const rp = mx.dealer || {};
   const rows = [];
   for (const w of ["5m", "15m", "1h"]) {
     const v = rp[w];
@@ -1035,16 +1035,16 @@ function renderRpiBlock(mx) {
       ? fmtPct(v.dealer_share_pct) : "–";
     rows.push(row(w, val));
   }
-  return block("Доля дилеров (RPI)", rows.join(""),
+  return block("Доля дилеров", rows.join(""),
     "объём без сделок дилеров / общий объём фьючерса");
 }
 
-function renderVwapBlock(mx) {
-  const v = mx.vwap || {};
+function renderSmaBlock(mx) {
+  const v = mx.sma || {};
   const dev = v.deviation_pct;
   const cls = dev === null || dev === undefined ? "" : dev >= 0 ? "up" : "down";
-  return block("VWAP (с начала суток)",
-    row("VWAP", fmtNum(v.vwap, 1)) +
+  return block("SMA (с начала суток)",
+    row("SMA", fmtNum(v.sma, 1)) +
     row("Цена", fmtNum(v.price, 1)) +
     row("Отклонение", fmtPct(dev, 2), cls));
 }
@@ -1067,10 +1067,10 @@ function renderPositioningBlock(mx) {
   const q = p.quadrant || "neutral";
   const cls = q === "new_longs" || q === "shorts_closing" ? "up" :
     q === "new_shorts" || q === "longs_closing" ? "down" : "";
-  return block("Позиционирование (Δ×ΔOI, 15м)",
+  return block("Позиционирование (Δ×ΔDemand, 15м)",
     row("Состояние", QUADRANT_LABELS[q] || q, cls) +
     row("Δ дельта", fmtSignedNum(p.delta_quote, 0)) +
-    row("Δ OI (BTC)", fmtSignedNum(p.oi_change_base, 0)));
+    row("Δ Demand (BTC)", fmtSignedNum(p.demand_change_base, 0)));
 }
 
 function renderTurnoverBlock(mx) {
@@ -1079,30 +1079,30 @@ function renderTurnoverBlock(mx) {
   for (const w of ["5m", "15m", "1h"]) {
     rows.push(row(w, fmtPct(t[w], 2)));
   }
-  return block("Оборот (% от OI)", rows.join(""));
+  return block("Оборот (% от Demand)", rows.join(""));
 }
 
-function renderFundingBlock(mx) {
-  const f = mx.funding;
-  if (!f) return block("Funding", row("Статус", "нет данных"));
+function renderCommissionBlock(mx) {
+  const f = mx.commission;
+  if (!f) return block("Commission", row("Статус", "нет данных"));
   const rate = f.current_rate === null || f.current_rate === undefined
     ? "–" : (f.current_rate * 100).toFixed(4) + "%";
   const cls = f.current_rate === null || f.current_rate === undefined ? ""
     : f.current_rate >= 0 ? "up" : "down";
-  return block("Funding (фьючерс)",
+  return block("Commission (фьючерс)",
     row("Текущая ставка", rate, cls) +
-    row("До выплаты", fmtCountdown(f.next_funding_time_ms)) +
+    row("До выплаты", fmtCountdown(f.next_commission_time_ms)) +
     row("Прошлая ставка", f.last_rate === null || f.last_rate === undefined
       ? "–" : (f.last_rate * 100).toFixed(4) + "%"));
 }
 
 function renderLsBlock(mx) {
   const ls = mx.ls_ratios;
-  if (!ls) return block("Long/Short (Binance)", row("Статус", "нет данных"));
+  if (!ls) return block("Long/Short", row("Статус", "нет данных"));
   const names = {
     global_account: "Глоб. (аккаунты)",
     top_position: "Топ-трейдеры (позиции)",
-    taker: "Тейкеры (Binance)",
+    taker: "Тейкеры",
   };
   const rows = [];
   for (const kind of Object.keys(names)) {
@@ -1112,7 +1112,7 @@ function renderLsBlock(mx) {
     const cls = v && v.long_pct !== null ? (v.long_pct >= 50 ? "up" : "down") : "";
     rows.push(row(names[kind], `${ratio} <span class="metric-sub">L ${l}</span>`, cls));
   }
-  return block("Long/Short (Binance)", rows.join(""), "срезы 5м");
+  return block("Long/Short", rows.join(""), "срезы 5м");
 }
 
 function renderDivergenceBlock(mx) {
@@ -1127,8 +1127,8 @@ function renderDivergenceBlock(mx) {
         `${fmtClock(s.bar_time_ms)} <span class="metric-sub">@ ${fmtNum(s.price, 0)}</span>`, cls);
     }).join("");
   }
-  return block("Дивергенция цена/CVD", inner,
-    "экстремум цены без подтверждения CVD, окно 60м");
+  return block("Дивергенция цена/X", inner,
+    "экстремум цены без подтверждения X, окно 60м");
 }
 
 function renderWhaleBlock(mx) {
@@ -1150,7 +1150,7 @@ function renderWhaleBlock(mx) {
     }
   }
   return block("Крупные сделки", `<div class="metric-feed">${rows.join("")}</div>`,
-    "порог ≈ p99.9 объёма сделки за последний час, мин. 100k USDT");
+    "порог настраивается оператором");
 }
 
 function renderLiquidationsBlock(mx) {
@@ -1180,10 +1180,10 @@ function renderLiquidationsBlock(mx) {
 function renderMetrics(mx) {
   if (!mx) return;
   $("mx-col-flow").innerHTML =
-    renderTakerRatioBlock(mx) + renderVelocityBlock(mx) + renderRpiBlock(mx) + renderVwapBlock(mx);
+    renderTakerRatioBlock(mx) + renderVelocityBlock(mx) + renderDealerBlock(mx) + renderSmaBlock(mx);
   $("mx-col-pos").innerHTML =
     renderDeltaDivBlock(mx) + renderPositioningBlock(mx) + renderTurnoverBlock(mx) +
-    renderFundingBlock(mx) + renderLsBlock(mx);
+    renderCommissionBlock(mx) + renderLsBlock(mx);
   $("mx-col-events").innerHTML =
     renderDivergenceBlock(mx) + renderWhaleBlock(mx) + renderLiquidationsBlock(mx);
   setChipLIQ(mx.liquidations);
@@ -1207,7 +1207,7 @@ function applyDivergenceMarkers(mx) {
     position: s.kind === "bearish" ? "aboveBar" : "belowBar",
     color: s.kind === "bearish" ? COLORS.down : COLORS.up,
     shape: s.kind === "bearish" ? "arrowDown" : "arrowUp",
-    text: s.kind === "bearish" ? "CVD bear" : "CVD bull",
+    text: s.kind === "bearish" ? "X bear" : "X bull",
   }));
   // whale prints as circle markers on the price pane
   const wh = (mx.whale || {}).futures || {};
@@ -1241,7 +1241,7 @@ function setChipLIQ(lq) {
 /* ------------------------------------------------------------------ */
 /* drawing tools: vertical lines, horizontal lines, measurement        */
 /* ------------------------------------------------------------------ */
-const DRAWINGS_KEY = "bmfm.drawings.v1";
+const DRAWINGS_KEY = "dash.drawings.v1";
 const DRAW_COLOR = "#c3c2b7";
 const DRAW_HIT_PX = 7;
 const DRAW_DEBUG = new URLSearchParams(location.search).has("debug");
@@ -1447,7 +1447,7 @@ function reattachDrawings() {
   // vertical lines + measurement live on primitives attached per pane
   // (old series were removed in buildSeries, so their primitives are gone)
   for (const [name, isPricePane] of [
-    ["candle", true], ["spotCvd", false], ["futCvd", false], ["oi", false],
+    ["candle", true], ["spotX", false], ["futX", false], ["demand", false],
   ]) {
     try {
       const prim = makeDrawPrimitive(isPricePane);
@@ -1622,7 +1622,7 @@ function bindDrawTools() {
 function onSettingChanged(key, value) {
   state[key] = value;
   saveSettings();
-  if (key === "oiUnit") {
+  if (key === "demandUnit") {
     buildSeries();   // color switch
     applyData();
     return;
@@ -1639,10 +1639,10 @@ function onSettingChanged(key, value) {
 }
 
 function bindControls() {
-  const groups = ["ctl-range", "ctl-interval", "ctl-anchor", "ctl-display", "ctl-oiunit"];
+  const groups = ["ctl-range", "ctl-interval", "ctl-anchor", "ctl-display", "ctl-demandunit"];
   const keyByGroup = {
     "ctl-range": "range", "ctl-interval": "interval", "ctl-anchor": "anchor",
-    "ctl-display": "display", "ctl-oiunit": "oiUnit",
+    "ctl-display": "display", "ctl-demandunit": "demandUnit",
   };
   for (const id of groups) {
     $(id).addEventListener("click", (ev) => {

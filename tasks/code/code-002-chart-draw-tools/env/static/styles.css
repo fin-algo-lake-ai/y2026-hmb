@@ -8,10 +8,10 @@
   --grid: #2c2c2a;
   --baseline: #383835;
   --border: rgba(255, 255, 255, 0.10);
-  --series-1: #3987e5;  /* blue   - Spot CVD */
-  --series-2: #d95926;  /* orange - Futures CVD */
-  --series-3: #9085e9;  /* violet - Open Interest */
-  --series-4: #c98500;  /* yellow - OI USDT est */
+  --series-1: #3987e5;  /* blue   - Spot X */
+  --series-2: #d95926;  /* orange - Futures X */
+  --series-3: #9085e9;  /* violet - Demand */
+  --series-4: #c98500;  /* yellow - Demand USDT est */
   --up: #0ca30c;
   --down: #d03b3b;
   --good: #0ca30c;

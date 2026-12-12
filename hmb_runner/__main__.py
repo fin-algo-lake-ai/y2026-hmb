@@ -42,6 +42,9 @@ def main():
     p.add_argument("--force", action="store_true",
                    help="пересоздать workspace, даже если он уже есть")
     p.add_argument("--no-record", action="store_true", help="не писать в журнал")
+    p.add_argument("--skip-audit", action="store_true",
+                   help="не запускать этап audit (перепроверка вердикта verifier'а "
+                        "той же LLM) после verify")
 
     p = sub.add_parser("verify", help="проверить workspace и записать результат в журнал")
     p.add_argument("task_id")
@@ -67,7 +70,8 @@ def main():
     elif a.cmd == "run_cli":
         core.run_cli_task(a.task_id, model=a.model, notes=a.notes,
                           timeout_min=a.timeout_min, force=a.force,
-                          record=not a.no_record, agent=a.agent)
+                          record=not a.no_record, agent=a.agent,
+                          skip_audit=a.skip_audit)
     elif a.cmd == "verify":
         core.verify_task(a.task_id, a.workspace, a.notes, a.model,
                          record=not a.no_record)

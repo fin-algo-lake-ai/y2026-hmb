@@ -1,4 +1,4 @@
-"""Verifier для xls-002-sentiment1 (нужен openpyxl).
+"""Verifier для xls-002-sentiment (нужен openpyxl).
 
 Эталон считается из исходного env/data/orders.xlsx: тональность каждой фразы
 feedback берётся из фиксированного лексикона LEXICON (детерминированный

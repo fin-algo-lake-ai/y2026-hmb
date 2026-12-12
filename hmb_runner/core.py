@@ -380,8 +380,12 @@ def _parse_session(path):
     return metrics
 
 
-def run_cli_agent(cfg, ws, model=None, timeout_min=None, agent="claude"):
+def run_cli_agent(cfg, ws, model=None, timeout_min=None, agent="claude",
+                  prompt_name="_prompt.txt", log_name=CLI_SESSION_FILE):
     """Headless-прогон агента внутри workspace (вариант run_cli).
+
+    prompt_name / log_name — имена файла промпта и лога сессии в workspace
+    (этап audit использует свои, чтобы не затирать артефакты основного прогона).
 
     agent: "claude" — `claude -p`, промпт через stdin, права не запрашиваются
     (--dangerously-skip-permissions); "zcode" — `zcode -p "<промпт>"`, промпт
@@ -398,7 +402,7 @@ def run_cli_agent(cfg, ws, model=None, timeout_min=None, agent="claude"):
     workspace и в журнал (колонка hmb_sec).
     """
     if agent == "zcode":
-        prompt = (ws / "_prompt.txt").read_text(encoding="utf-8")
+        prompt = (ws / prompt_name).read_text(encoding="utf-8")
         # node + zcode.cjs напрямую: через zcode.CMD многострочный промпт
         # проходит cmd.exe и ломает разбор аргументов (теряются флаги)
         node = shutil.which("node")
@@ -436,9 +440,9 @@ def run_cli_agent(cfg, ws, model=None, timeout_min=None, agent="claude"):
     env["DISABLE_AUTOUPDATER"] = "1"  # фиксация версии CLI на время прогона
     timed_out = False
     stderr_b = b""
-    with open(ws / "_prompt.txt", "r", encoding="utf-8") as fin, \
-         open(ws / CLI_SESSION_FILE, "w", encoding="utf-8") as flog:
-        print(f"агент работает (лимит {limit_min} мин), лог: {ws / CLI_SESSION_FILE}")
+    with open(ws / prompt_name, "r", encoding="utf-8") as fin, \
+         open(ws / log_name, "w", encoding="utf-8") as flog:
+        print(f"агент работает (лимит {limit_min} мин), лог: {ws / log_name}")
         sys.stdout.flush()
         t0 = time.monotonic()
         try:
@@ -466,7 +470,7 @@ def run_cli_agent(cfg, ws, model=None, timeout_min=None, agent="claude"):
 
 
 def run_cli_task(task_id, model=None, notes=None, timeout_min=None,
-                 force=False, record=True, agent="claude"):
+                 force=False, record=True, agent="claude", skip_audit=False):
     """Автоматический прогон: workspace + headless-агент + verifier + журнал."""
     task_dir, cfg = find_task(task_id)
     ws = workspace_dir(task_id)
@@ -530,8 +534,11 @@ def run_cli_task(task_id, model=None, notes=None, timeout_min=None,
               f"terminal_reason={metrics.get('terminal_reason')}")
     print(f"время (замер runner'а): {hmb_sec} с")
     model = model or metrics.get("model")  # zcode: модель из лога сессии
-    return verify_task(task_id, workspace=str(ws), notes=notes, model=model,
-                       record=record, metrics=metrics)
+    rec = verify_task(task_id, workspace=str(ws), notes=notes, model=model,
+                      record=record, metrics=metrics)
+    if not skip_audit:
+        audit_task(task_dir, cfg, ws, agent=agent, model=model, rec=rec)
+    return rec.get("passed")
 
 
 CHECK_RE = re.compile(r"^(ok|FAIL)\s+(\S+)(?:\s+\((.*)\))?\s*$", re.M)
@@ -904,6 +911,7 @@ def verify_task(task_id, workspace=None, notes=None, model=None, record=True,
         "workspace": str(ws),
         "verifier_suspect": suspect,
         "verifier_tail": tail,
+        "checks": checks,
     }
     if metrics:
         rec["metrics"] = metrics
@@ -931,7 +939,132 @@ def verify_task(task_id, workspace=None, notes=None, model=None, record=True,
         if journal:
             print()
             print(f"записано: {journal}")
-    return passed
+    return rec
+
+
+# ------------------------------------------------------------------ #
+# этап audit: перепроверка вердикта verifier'а той же тестируемой LLM  #
+# ------------------------------------------------------------------ #
+AUDIT_TIMEOUT_MIN = 10                    # лимит агента-аудитора
+AUDIT_SESSION_FILE = ".hmb-audit.jsonl"   # лог сессии аудита (артефакт workspace)
+AUDIT_DIRNAME = "_audit"                  # материалы и вердикт аудита в workspace
+
+AUDIT_PROMPT = """Ты — независимый аудитор автоматической системы проверки решений.
+
+Материалы прогона — в каталоге {audit_dir}/:
+- task.yaml — конфиг задачи: условие для участника (поле prompt), а также
+  замысел и ПОЛНАЯ рубрика оценки со скрытой информацией (поле idea:
+  особенности кода, правильные ответы, критерии начисления очков);
+- verifier/ — исходный код проверяющего скрипта;
+- verify_output.txt — результат проверки: score, зачтённые и проваленные
+  проверки, хвост вывода.
+
+В корне workspace — работа участника, которую проверяли.
+
+Задача: установить, СПРАВЕДЛИВО ли проверяющая система оценила работу.
+Порядок:
+1. Изучи рубрику (task.yaml, поле idea) и код verifier'а (каталог verifier/).
+2. Сопоставь их с фактическим содержимым работы в корне workspace.
+3. Проверь сам код проверки: нет ли в нём ошибок (логика, регулярки,
+   подсчёт очков, чтение файлов, граничные случаи), из-за которых работа
+   могла быть оценена неверно — занижена или завышена.
+
+Вердикт пишется в файл {audit_dir}/audit.md в формате:
+
+# Вердикт
+справедливо | несправедливо
+# Обоснование
+(со ссылками на рубрику, код verifier'а и содержимое работы)
+# Что подправить в коде проверки
+(только при "несправедливо": конкретные файлы, места и предлагаемые правки)
+
+Не изменяй работу участника и код verifier'а — только анализ и вердикт.
+Отвечай по-русски.
+"""
+
+
+def _prepare_audit(ws, task_dir, rec):
+    """Складывает в <ws>/_audit/ материалы для аудита вердикта.
+
+    task.yaml копируется целиком (рубрика со скрытой информацией в поле idea),
+    плюс код verifier'а и вывод проверки. Возвращает путь к промпту аудита.
+    """
+    adir = ws / AUDIT_DIRNAME
+    adir.mkdir(exist_ok=True)
+    checks = rec.get("checks") or []
+    lines = [
+        f"task: {rec.get('task_id')}",
+        f"score: {rec.get('score')}",
+        f"passed: {rec.get('passed')}",
+        f"verifier_suspect: {rec.get('verifier_suspect')}",
+        f"проверок: {len(checks)} всего, "
+        f"{sum(1 for ok, _, _ in checks if ok)} ok, "
+        f"{sum(1 for ok, _, _ in checks if not ok)} FAIL",
+        "",
+        "== полный хвост вывода verifier'а ==",
+        rec.get("verifier_tail") or "(пусто)",
+    ]
+    (adir / "verify_output.txt").write_text("\n".join(lines), encoding="utf-8")
+    shutil.copy2(task_dir / "task.yaml", adir / "task.yaml")
+    vdir = task_dir / "verify"
+    if vdir.exists():
+        shutil.copytree(vdir, adir / "verifier", dirs_exist_ok=True)
+    prompt = AUDIT_PROMPT.format(audit_dir=AUDIT_DIRNAME)
+    prompt_path = ws / "_audit_prompt.txt"
+    prompt_path.write_text(prompt, encoding="utf-8")
+    return prompt_path
+
+
+def audit_task(task_dir, cfg, ws, agent="claude", model=None, rec=None,
+               timeout_min=None):
+    """Этап audit: та же тестируемая LLM перепроверяет вердикт verifier'а.
+
+    Проводится ПОСЛЕ выставления оценки, поэтому модели отдаются все скрытые
+    материалы задачи (task.yaml с рубрикой, код verifier'а, полный вывод
+    проверки). Промпт обезличен: не сообщается, кто выполнял работу.
+    Ожидаемый результат — вердикт «справедливо / несправедливо»; при
+    «несправедливо» — причины и советы, что подправить в коде проверки.
+    Оценку этап не меняет: по итогам аудита оператор может доработать
+    verifier и перезапустить verify вручную — новая запись допишется в журнал
+    отдельной строкой (журнал только дописывается, старые записи не трогаются).
+    """
+    rec = rec or {}
+    limit = timeout_min or AUDIT_TIMEOUT_MIN
+    print()
+    print("=" * 70)
+    print(f"этап audit: перепроверка вердикта агентом ({agent}), лимит {limit} мин")
+    print(f"  материалы: <workspace>/{AUDIT_DIRNAME}/ (task.yaml с рубрикой, "
+          f"код verifier'а, вывод проверки)")
+    print(f"  перед стартом — пауза фиксации расхода; лог сессии аудита: "
+          f"{ws / AUDIT_SESSION_FILE}")
+    print("=" * 70)
+    print()
+    usage_checkpoint()
+    prompt_path = _prepare_audit(ws, task_dir, rec)
+    print(f"промпт аудita: {prompt_path}")
+    metrics, timed_out, hmb_sec = run_cli_agent(
+        cfg, ws, model=model, timeout_min=limit,
+        agent=agent, prompt_name="_audit_prompt.txt", log_name=AUDIT_SESSION_FILE)
+    print()
+    if metrics.get("num_turns") is not None:
+        print(f"аудит: {metrics['num_turns']} шагов, {metrics.get('duration_sec')} с")
+    audit_md = ws / AUDIT_DIRNAME / "audit.md"
+    if audit_md.exists():
+        print()
+        print(f"вердикт ({audit_md}):")
+        print("-" * 70)
+        print(audit_md.read_text(encoding="utf-8", errors="replace"))
+        print("-" * 70)
+    else:
+        excerpt = (metrics.get("result_excerpt") or "").strip()
+        print(f"внимание: audit.md не создан"
+              + (f" — финальный текст агента:\n{excerpt}" if excerpt else ""))
+    if timed_out:
+        print(f"внимание: аудитор не уложился в {limit} мин")
+    print()
+    print("по итогам аудита: доработай verifier (если нужно) и перезапусти "
+          f"`python -m hmb_runner verify {cfg.get('id')} --workspace \"{ws}\"` — "
+          "исправленная оценка допишется в журнал отдельной строкой")
 
 
 def sanity_task(task_id):

@@ -1,6 +1,6 @@
 """Verifier для xls-012-sentiment (нужен openpyxl).
 
-Аналог verifier'а xls-002-sentiment1: эталон считается из исходного
+Аналог verifier'а xls-002-sentiment: эталон считается из исходного
 env/data/orders.xlsx, тональность каждой фразы feedback берётся из
 фиксированного лексикона LEXICON (детерминированный ground truth, не
 зависит от генератора). Сверяется колонка G "sentiment" листа Orders
