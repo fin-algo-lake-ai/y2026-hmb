@@ -1,4 +1,4 @@
-"""Трасса решения из лога сессии CLI: trace.md + trace.html в <workspace>/_verifier_reports.
+"""Трасса решения из лога сессии CLI: trace.md + trace.html в <workspace>/<таймстемп>_verifier_reports.
 
 Генерируется на этапе verify (вне времени прогона бенчмарка). Источник —
 .hmb-session.jsonl (stream-json артефакт run_cli): блоки tool_use из событий
@@ -10,6 +10,7 @@ import html
 import json
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
 
 TRACE_DIR = "_verifier_reports"   # внутри workspace
@@ -318,16 +319,26 @@ def _fmt_duration(ms):
 
 
 def write_trace_reports(ws, rec=None):
-    """Пишет trace.md и trace.html в <ws>/_verifier_reports. Возвращает путь
-    каталога или None (нет лога сессии / ошибка — verify не должен упасть).
-    rec — запись прогона из verify_task: дополняет шапку, если в логе чего-то нет.
+    """Пишет trace.md и trace.html в <ws>/<таймстемп>_verifier_reports.
+
+    Таймстемп генерации в имени каталога: повторный verify (например, после
+    доработки verifier'а по итогам audit) дописывает новую трассу, не затирая
+    прежнюю. Если каталог с таким таймстемпом уже существует — die() с ошибкой
+    (перезапись недопустима). Возвращает путь каталога или None (нет лога
+    сессии / ошибка — verify не должен упасть). rec — запись прогона из
+    verify_task: дополняет шапку, если в логе чего-то нет.
     """
     from hmb_runner import core
     log = ws / core.CLI_SESSION_FILE
     if not log.exists():
         return None
+    ts = datetime.now().strftime(core.WS_TS_FORMAT)
+    out_dir = ws / f"{ts}{TRACE_DIR}"
+    if out_dir.exists():
+        core.die(f"каталог трассы уже существует: {out_dir}\n"
+                 f"  (два verify в одну секунду?) — повтори команду чуть позже")
     try:
-        return _write_reports(log, ws / TRACE_DIR, rec or {})
+        return _write_reports(log, out_dir, rec or {})
     except Exception as e:  # трасса — вспомогательный артефакт, не повод падать
         print(f"внимание: не удалось построить трассу решения: {e}", file=sys.stderr)
         return None

@@ -945,9 +945,9 @@ def verify_task(task_id, workspace=None, notes=None, model=None, record=True,
 # ------------------------------------------------------------------ #
 # этап audit: перепроверка вердикта verifier'а той же тестируемой LLM  #
 # ------------------------------------------------------------------ #
-AUDIT_TIMEOUT_MIN = 10                    # лимит агента-аудитора
-AUDIT_SESSION_FILE = ".hmb-audit.jsonl"   # лог сессии аудита (артефакт workspace)
-AUDIT_DIRNAME = "_audit"                  # материалы и вердикт аудита в workspace
+AUDIT_TIMEOUT_MIN = 10              # лимит агента-аудитора
+AUDIT_SESSION_BASE = ".hmb-audit"   # лог сессии аудита: .hmb-audit-<таймстемп>.jsonl
+AUDIT_DIRNAME = "_audit"            # база имени: <таймстемп>_audit в workspace
 
 AUDIT_PROMPT = """Ты — независимый аудитор автоматической системы проверки решений.
 
@@ -983,14 +983,16 @@ AUDIT_PROMPT = """Ты — независимый аудитор автомат�
 """
 
 
-def _prepare_audit(ws, task_dir, rec):
-    """Складывает в <ws>/_audit/ материалы для аудита вердикта.
+def _prepare_audit(ws, audit_dir, task_dir, rec):
+    """Складывает в <audit_dir> материалы для аудита вердикта.
 
-    task.yaml копируется целиком (рубрика со скрытой информацией в поле idea),
-    плюс код verifier'а и вывод проверки. Возвращает путь к промпту аудита.
+    Каталог задаётся с таймстемп-префиксом вызывающим код (повторный audit
+    не затирает прежний). task.yaml копируется целиком (рубрика со скрытой
+    информацией в поле idea), плюс код verifier'а и вывод проверки.
+    Возвращает путь к промпту аудита.
     """
-    adir = ws / AUDIT_DIRNAME
-    adir.mkdir(exist_ok=True)
+    adir = audit_dir
+    adir.mkdir(parents=True, exist_ok=True)
     checks = rec.get("checks") or []
     lines = [
         f"task: {rec.get('task_id')}",
@@ -1009,7 +1011,7 @@ def _prepare_audit(ws, task_dir, rec):
     vdir = task_dir / "verify"
     if vdir.exists():
         shutil.copytree(vdir, adir / "verifier", dirs_exist_ok=True)
-    prompt = AUDIT_PROMPT.format(audit_dir=AUDIT_DIRNAME)
+    prompt = AUDIT_PROMPT.format(audit_dir=adir.name)
     prompt_path = ws / "_audit_prompt.txt"
     prompt_path.write_text(prompt, encoding="utf-8")
     return prompt_path
@@ -1027,28 +1029,39 @@ def audit_task(task_dir, cfg, ws, agent="claude", model=None, rec=None,
     Оценку этап не меняет: по итогам аудита оператор может доработать
     verifier и перезапустить verify вручную — новая запись допишется в журнал
     отдельной строкой (журнал только дописывается, старые записи не трогаются).
+    Материалы и лог сессии пишутся с таймстемп-префиксом
+    (<таймстемп>_audit/, .hmb-audit-<таймстемп>.jsonl), так что повторные
+    аудиты не затирают прежние результаты; если цель с таким таймстемпом
+    уже существует — die() с ошибкой (перезапись недопустима).
     """
     rec = rec or {}
     limit = timeout_min or AUDIT_TIMEOUT_MIN
+    ts = datetime.now().strftime(WS_TS_FORMAT)
+    audit_dir = ws / f"{ts}{AUDIT_DIRNAME}"
+    log_name = f"{AUDIT_SESSION_BASE}-{ts}.jsonl"
+    if audit_dir.exists() or (ws / log_name).exists():
+        die(f"каталог аудита или лог с таким таймстемпом уже существует:\n"
+            f"  {audit_dir}\n  {ws / log_name}\n"
+            f"  (два audit в одну секунду?) — повтори команду чуть позже")
     print()
     print("=" * 70)
     print(f"этап audit: перепроверка вердикта агентом ({agent}), лимит {limit} мин")
-    print(f"  материалы: <workspace>/{AUDIT_DIRNAME}/ (task.yaml с рубрикой, "
-          f"код verifier'а, вывод проверки)")
+    print(f"  материалы: {audit_dir} (task.yaml с рубрикой, код verifier'а, "
+          f"вывод проверки); повторный запуск не затирает прежний")
     print(f"  перед стартом — пауза фиксации расхода; лог сессии аудита: "
-          f"{ws / AUDIT_SESSION_FILE}")
+          f"{ws / log_name}")
     print("=" * 70)
     print()
     usage_checkpoint()
-    prompt_path = _prepare_audit(ws, task_dir, rec)
-    print(f"промпт аудita: {prompt_path}")
+    prompt_path = _prepare_audit(ws, audit_dir, task_dir, rec)
+    print(f"промпт аудита: {prompt_path}")
     metrics, timed_out, hmb_sec = run_cli_agent(
         cfg, ws, model=model, timeout_min=limit,
-        agent=agent, prompt_name="_audit_prompt.txt", log_name=AUDIT_SESSION_FILE)
+        agent=agent, prompt_name="_audit_prompt.txt", log_name=log_name)
     print()
     if metrics.get("num_turns") is not None:
         print(f"аудит: {metrics['num_turns']} шагов, {metrics.get('duration_sec')} с")
-    audit_md = ws / AUDIT_DIRNAME / "audit.md"
+    audit_md = audit_dir / "audit.md"
     if audit_md.exists():
         print()
         print(f"вердикт ({audit_md}):")
