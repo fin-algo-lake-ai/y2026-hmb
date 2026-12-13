@@ -1,4 +1,4 @@
-"""Verifier для code-002-chart-draw-tools (вариант A: структурный отчёт + ключевые слова).
+"""Verifier для code-002-chart-draw-tools-v2 (вариант A: структурный отчёт + ключевые слова).
 
 Читает <HMB_WORKSPACE>/report.json и детерминированно (regex по полям) начисляет
 очки по рубрике из task.yaml (поле idea, сумма 5):

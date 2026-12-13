@@ -381,22 +381,37 @@ def _parse_session(path):
 
 
 def run_cli_agent(cfg, ws, model=None, timeout_min=None, agent="claude",
-                  prompt_name="_prompt.txt", log_name=CLI_SESSION_FILE):
-    """Headless-прогон агента внутри workspace (вариант run_cli).
+                  prompt_name="_prompt.txt", log_name=CLI_SESSION_FILE,
+                  readonly=False, extra_env=None):
+    """Headless-прогон агента внутри workspace (основной прогон и этап audit).
 
     prompt_name / log_name — имена файла промпта и лога сессии в workspace
     (этап audit использует свои, чтобы не затирать артефакты основного прогона).
 
-    agent: "claude" — `claude -p`, промпт через stdin, права не запрашиваются
-    (--dangerously-skip-permissions); "zcode" — `zcode -p "<промпт>"`, промпт
-    аргументом, --mode yolo (дефолт для -p), флага --model нет — модель из
-    конфига ZCode, фактическая попадает в лог (turn.started → modelSelection);
-    "opencode" — `opencode run --format json --auto --thinking`, промпт через
-    stdin, --model "provider/model" поддерживается (иначе модель из конфига
-    opencode, фиксируется в метаданных прогона). Полный лог пишется в
-    <ws>/.hmb-session.jsonl (артефакт прогона).
-    Разрешения не запрашиваются ни в одном варианте — вызывающий код обязан до
-    этого показать WARNING (см. run_cli_task).
+    agent: "claude" — `claude -p`, промпт через stdin; "zcode" — `zcode -p
+    "<промпт>"`, промпт аргументом, флага --model нет — модель из конфига
+    ZCode, фактическая попадает в лог (turn.started → modelSelection);
+    "opencode" — `opencode run --format json --thinking`, промпт через stdin,
+    --model "provider/model" поддерживается. Права не запрашиваются ни в
+    одном варианте — вызывающий код обязан до этого показать WARNING (см.
+    run_cli_task). Полный лог пишется в файл log_name (артефакт прогона).
+
+    readonly (этап audit) — режим «только чтение»: у модели отбираются все
+    инструменты записи и shell, а всё, что потребовало бы подтверждения,
+    отклоняется автоматически:
+    - claude — без --dangerously-skip-permissions; `--tools Read,Grep,Glob`
+      (остальные built-in инструменты не существуют для модели, включая
+      Bash/Write/Edit/Agent — сабагентов породить тоже нельзя) +
+      `--permission-mode dontAsk` + `--permission-prompts none` +
+      `--strict-mcp-config` (MCP-серверы не загружаются);
+    - zcode — `--disallowed-tools` снимает Bash/Write/Edit/Agent/... (mode
+      остаётся yolo: подтверждений не будет, но и писать нечем);
+    - opencode — без `--auto` (headless сам отклоняет запросы разрешений) +
+      deny-правила edit/shell/subagent в конфиге аудита (путь передаётся
+      через extra_env → OPENCODE_CONFIG; deny enforced независимо от --auto).
+    Финальный текст агента — вердикт; создать файлы он не может, audit.md
+    пишет runner (см. audit_task).
+
     Возвращает (metrics, timed_out, hmb_sec) — hmb_sec это собственный замер
     runner'а (time.monotonic до/после subprocess.run), попадает в метаданные
     workspace и в журнал (колонка hmb_sec).
@@ -416,12 +431,17 @@ def run_cli_agent(cfg, ws, model=None, timeout_min=None, agent="claude",
             base = [exe]
         cmdline = base + ["-p", prompt,
                           "--output-format", "stream-json", "--verbose"]
+        if readonly:  # audit: пишущих инструментов и shell у аудитора нет
+            cmdline += ["--disallowed-tools", *ZCODE_AUDIT_DISALLOWED]
         stdin_src = subprocess.DEVNULL
     elif agent == "opencode":
         exe = shutil.which("opencode")
         if not exe:
             die("CLI не найден: opencode (проверь `python -m hmb_runner snapshot`)")
-        cmdline = [exe, "run", "--format", "json", "--auto", "--thinking"]
+        cmdline = [exe, "run", "--format", "json"]
+        if not readonly:
+            cmdline += ["--auto"]  # без него headless отклоняет любые разрешения
+        cmdline += ["--thinking"]
         if model:
             cmdline += ["--model", model]
         stdin_src = None  # промпт уходит через stdin (fin ниже)
@@ -429,15 +449,26 @@ def run_cli_agent(cfg, ws, model=None, timeout_min=None, agent="claude",
         exe = shutil.which("claude")
         if not exe:
             die("CLI не найден: claude (проверь `python -m hmb_runner snapshot`)")
-        cmdline = [exe, "-p",
-                   "--output-format", "stream-json", "--verbose",
-                   "--dangerously-skip-permissions"]
+        cmdline = [exe, "-p", "--output-format", "stream-json", "--verbose"]
+        if readonly:
+            # audit: только чтение — записывающих инструментов и shell у
+            # модели нет, всё, что требовало бы подтверждения, отклонено
+            cmdline += ["--permission-mode", "dontAsk",
+                        "--permission-prompts", "none",
+                        "--tools", "Read,Grep,Glob",
+                        "--disallowedTools", "mcp__*",
+                        "--strict-mcp-config",
+                        "--no-session-persistence"]
+        else:
+            cmdline += ["--dangerously-skip-permissions"]
         if model:
             cmdline += ["--model", model]
         stdin_src = None  # промпт уходит через stdin (fin ниже)
     limit_min = timeout_min or cfg.get("time_limit_min") or 30
     env = os.environ.copy()
     env["DISABLE_AUTOUPDATER"] = "1"  # фиксация версии CLI на время прогона
+    if extra_env:
+        env.update(extra_env)
     timed_out = False
     stderr_b = b""
     with open(ws / prompt_name, "r", encoding="utf-8") as fin, \
@@ -949,6 +980,26 @@ AUDIT_TIMEOUT_MIN = 10              # лимит агента-аудитора
 AUDIT_SESSION_BASE = ".hmb-audit"   # лог сессии аудита: .hmb-audit-<таймстемп>.jsonl
 AUDIT_DIRNAME = "_audit"            # база имени: <таймстемп>_audit в workspace
 
+# Инструменты zcode, отбираемые у аудитора (readonly): всё, чем можно
+# изменять файлы, выполнять команды или порождать агентов; плюс
+# AskUserQuestion — в headless отвечать некому (вектор зависания).
+ZCODE_AUDIT_DISALLOWED = ["Bash", "Edit", "Write", "NotebookEdit", "Agent",
+                          "AskUserQuestion", "Skill", "Workflow",
+                          "EnterWorktree", "ExitWorktree",
+                          "CronCreate", "CronDelete", "CronUpdate"]
+
+# Deny-правила конфига opencode для аудита (readonly): запрет изменений
+# файлов (edit/write/patch), shell, сабагентов, скиллов и выхода за
+# пределы workspace. Deny действует всегда — даже при --auto.
+OPENCODE_AUDIT_DENY = [
+    {"action": "edit", "resource": "*", "effect": "deny"},
+    {"action": "shell", "resource": "*", "effect": "deny"},
+    {"action": "subagent", "resource": "*", "effect": "deny"},
+    {"action": "skill", "resource": "*", "effect": "deny"},
+    {"action": "external_directory", "resource": "*", "effect": "deny"},
+    {"action": "execute", "resource": "*", "effect": "deny"},
+]
+
 AUDIT_PROMPT = """Ты — независимый аудитор автоматической системы проверки решений.
 
 Материалы прогона — в каталоге {audit_dir}/:
@@ -957,7 +1008,9 @@ AUDIT_PROMPT = """Ты — независимый аудитор автомат�
   особенности кода, правильные ответы, критерии начисления очков);
 - verifier/ — исходный код проверяющего скрипта;
 - verify_output.txt — результат проверки: score, зачтённые и проваленные
-  проверки, хвост вывода.
+  проверки, хвост вывода;
+- trace.md — трасса решения участника: действия агента и их вывод
+  (копируется, если строилась на этапе verify).
 
 В корне workspace — работа участника, которую проверяли.
 
@@ -969,7 +1022,12 @@ AUDIT_PROMPT = """Ты — независимый аудитор автомат�
    подсчёт очков, чтение файлов, граничные случаи), из-за которых работа
    могла быть оценена неверно — занижена или завышена.
 
-Вердикт пишется в файл {audit_dir}/audit.md в формате:
+Сессия аудита работает в режиме «только чтение»: инструменты записи файлов
+и shell-команд у тебя отобраны — ничего не создавай и не изменяй, verifier
+не запускай; работай только чтением. Изменения кода проверки лишь
+ПРЕДЛАГАЙ в вердикте — применять их будет оператор, не ты.
+
+Вердикт выведи финальным сообщением (целиком в последнем ответе), в формате:
 
 # Вердикт
 справедливо | несправедливо
@@ -978,7 +1036,8 @@ AUDIT_PROMPT = """Ты — независимый аудитор автомат�
 # Что подправить в коде проверки
 (только при "несправедливо": конкретные файлы, места и предлагаемые правки)
 
-Не изменяй работу участника и код verifier'а — только анализ и вердикт.
+Финальное сообщение runner сохранит в {audit_dir}/audit.md — создавать
+файлы не нужно и не получится.
 Отвечай по-русски.
 """
 
@@ -1011,10 +1070,69 @@ def _prepare_audit(ws, audit_dir, task_dir, rec):
     vdir = task_dir / "verify"
     if vdir.exists():
         shutil.copytree(vdir, adir / "verifier", dirs_exist_ok=True)
+    # трасса решения (если строилась на verify) — материал для аудитора,
+    # у которого нет shell: состав действий агента виден из trace.md
+    for td in sorted(ws.glob("*_verifier_reports"), reverse=True):
+        trace = td / "trace.md"
+        if trace.exists():
+            shutil.copy2(trace, adir / "trace.md")
+            break
     prompt = AUDIT_PROMPT.format(audit_dir=adir.name)
     prompt_path = ws / "_audit_prompt.txt"
     prompt_path.write_text(prompt, encoding="utf-8")
     return prompt_path
+
+
+def _opencode_readonly_config(adir):
+    """Конфиг opencode для аудита: пользовательский конфиг (если читается)
+    плюс deny-правила OPENCODE_AUDIT_DENY (запрет edit/shell/subagent/skill
+    и выхода за пределы workspace). Пишется в <adir>/opencode-readonly.json
+    (артефакт аудита), путь подставляется в OPENCODE_CONFIG на время запуска.
+    """
+    path = adir / "opencode-readonly.json"
+    cfg = {}
+    try:
+        loaded = json.loads(OPENCODE_CONFIG.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            cfg = loaded
+    except (OSError, ValueError):
+        pass
+    cfg["$schema"] = "https://opencode.ai/config.json"
+    cfg["permissions"] = OPENCODE_AUDIT_DENY
+    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                    encoding="utf-8")
+    return path
+
+
+def _final_agent_text(path):
+    """Полный финальный текст агента из stream-json лога (audit: вердикт).
+
+    claude/zcode — поле result/response последнего события type="result";
+    opencode — текст последнего события type="text". None, если текста нет.
+    """
+    if not path.exists():
+        return None
+    final, oc_text = None, None
+    for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        t = obj.get("type")
+        if t == "result":
+            txt = str(obj.get("result") or obj.get("response") or "").strip()
+            if txt:
+                final = txt
+        elif t == "text":
+            txt = ((obj.get("part") or {}).get("text") or "").strip()
+            if txt:
+                oc_text = txt
+    return final or oc_text
 
 
 def audit_task(task_dir, cfg, ws, agent="claude", model=None, rec=None,
@@ -1033,6 +1151,12 @@ def audit_task(task_dir, cfg, ws, agent="claude", model=None, rec=None,
     (<таймстемп>_audit/, .hmb-audit-<таймстемп>.jsonl), так что повторные
     аудиты не затирают прежние результаты; если цель с таким таймстемпом
     уже существует — die() с ошибкой (перезапись недопустима).
+
+    Аудитор работает в режиме «только чтение» (readonly=True): инструменты
+    записи и shell у него отобраны, поэтому править код он не может —
+    изменения verifier'а только ПРЕДЛАГАЕТ в вердикте, применяет их оператор.
+    Файл audit.md создаёт runner из финального сообщения агента; если агент
+    каким-то образом создал audit.md сам — его файл приоритетен.
     """
     rec = rec or {}
     limit = timeout_min or AUDIT_TIMEOUT_MIN
@@ -1045,9 +1169,10 @@ def audit_task(task_dir, cfg, ws, agent="claude", model=None, rec=None,
             f"  (два audit в одну секунду?) — повтори команду чуть позже")
     print()
     print("=" * 70)
-    print(f"этап audit: перепроверка вердикта агентом ({agent}), лимит {limit} мин")
+    print(f"этап audit: перепроверка вердикта агентом ({agent}), лимит {limit} мин, "
+          f"режим «только чтение» (правки только предлагаются)")
     print(f"  материалы: {audit_dir} (task.yaml с рубрикой, код verifier'а, "
-          f"вывод проверки); повторный запуск не затирает прежний")
+          f"вывод проверки, трасса решения); повторный запуск не затирает прежний")
     print(f"  перед стартом — пауза фиксации расхода; лог сессии аудита: "
           f"{ws / log_name}")
     print("=" * 70)
@@ -1055,13 +1180,24 @@ def audit_task(task_dir, cfg, ws, agent="claude", model=None, rec=None,
     usage_checkpoint()
     prompt_path = _prepare_audit(ws, audit_dir, task_dir, rec)
     print(f"промпт аудита: {prompt_path}")
+    extra_env = None
+    if agent == "opencode":  # deny-правила edit/shell — конфигом на этот запуск
+        extra_env = {"OPENCODE_CONFIG": str(_opencode_readonly_config(audit_dir))}
     metrics, timed_out, hmb_sec = run_cli_agent(
         cfg, ws, model=model, timeout_min=limit,
-        agent=agent, prompt_name="_audit_prompt.txt", log_name=log_name)
+        agent=agent, prompt_name="_audit_prompt.txt", log_name=log_name,
+        readonly=True, extra_env=extra_env)
     print()
     if metrics.get("num_turns") is not None:
         print(f"аудит: {metrics['num_turns']} шагов, {metrics.get('duration_sec')} с")
     audit_md = audit_dir / "audit.md"
+    if not audit_md.exists():
+        # у аудитора нет инструментов записи — вердикт приходит финальным
+        # сообщением; runner сохраняет его в audit.md
+        final = _final_agent_text(ws / log_name)
+        if final:
+            audit_md.write_text(final.rstrip() + "\n", encoding="utf-8")
+            print(f"вердикт (финальное сообщение агента) сохранён в {audit_md}")
     if audit_md.exists():
         print()
         print(f"вердикт ({audit_md}):")
