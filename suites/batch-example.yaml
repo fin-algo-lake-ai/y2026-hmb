@@ -1,0 +1,23 @@
+# Пример серии run_batch. Запуск:
+#   python -m hmb_runner run_batch --spec batch-example --dry-run   # только показать матрицу
+#   python -m hmb_runner run_batch --spec batch-example             # выполнять
+# Копируй под своё имя. CLI-флаги приоритетнее полей этого файла.
+
+agent: opencode            # v1 — только opencode: расход учитывается автоматически, без чекпоинтов
+
+# Задачи — списком или готовым набором из suites/ (одно из двух)
+tasks:
+  - code-001-json-flatten
+  - xls-002-sentiment
+# suite: core
+
+# Модели в формате provider/model; id — из `opencode models`
+models:
+  - opencode/deepseek-v4.1-flash-free
+  - opencode/big-pickle
+
+repeat: 1                  # прогонов на ячейку; для медиан и pass@1 — 3+
+# timeout_min: 20          # общий лимит ячейки; иначе time_limit_min каждой задачи
+max_cost_usd: 2.0          # мягкий стоп по накопленной стоимости (у free-моделей cost=0 — не сработает)
+audit: false               # аудит после каждой ячейки; обычно — отдельный проход audit_batch
+notes: пример серии

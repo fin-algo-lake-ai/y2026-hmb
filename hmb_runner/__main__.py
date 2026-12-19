@@ -1,4 +1,4 @@
-"""CLI: python -m hmb_runner {list,run_manual,run_cli,verify,sanity,snapshot}."""
+"""CLI: python -m hmb_runner {list,run_manual,run_cli,run_batch,audit_batch,verify,sanity,snapshot}."""
 
 import argparse
 import sys
@@ -46,12 +46,57 @@ def main():
                    help="не запускать этап audit (перепроверка вердикта verifier'а "
                         "той же LLM) после verify")
 
+    p = sub.add_parser("run_batch", help="серия прогонов: матрица задачи × модели "
+                                         "на opencode (docs/batch-mode-design.md)")
+    p.add_argument("--spec", help="yaml-спецификация батча (путь или имя из suites/)")
+    p.add_argument("--suite", help="набор задач: имя из suites/ или путь")
+    p.add_argument("--tasks", nargs="+", help="task-id'ы ячеек")
+    p.add_argument("--models", nargs="+",
+                   help="модели ячеек, provider/model (опенкоде; обязательны)")
+    p.add_argument("--repeat", type=int, help="прогонов на ячейку (по умолчанию 1)")
+    p.add_argument("--timeout-min", type=int,
+                   help="лимит ячейки в минутах (иначе time_limit_min задачи)")
+    p.add_argument("--notes", help="заметка к прогонам")
+    p.add_argument("--agent", choices=["opencode"], default=None,
+                   help="харнес ячеек (v1 — только opencode: учёт расхода автоматический)")
+    p.add_argument("--audit", action="store_true", default=None,
+                   help="этап audit после verify каждой ячейки (по умолчанию выключен; "
+                        "отдельный проход по батчу — audit_batch, в планах §8)")
+    p.add_argument("--max-cost-usd", type=float,
+                   help="аварийный стоп: суммарная стоимость серии (0/не задан — без лимита)")
+    p.add_argument("--no-record", action="store_true", default=None,
+                   help="не писать ячейки в журнал journal.xlsx")
+    p.add_argument("--dry-run", action="store_true",
+                   help="показать матрицу ячеек и выйти")
+    p.add_argument("--resume", metavar="BATCH_DIR",
+                   help="докрутить батч из results/batch-<ts>/ (перечитывает "
+                        "batch.yaml + state.jsonl)")
+
     p = sub.add_parser("verify", help="проверить workspace и записать результат в журнал")
     p.add_argument("task_id")
     p.add_argument("--workspace", help="каталог workspace (по умолчанию самый свежий задачи)")
     p.add_argument("--notes", help="заметка к прогону")
     p.add_argument("--model", help="модель в панели, если известна")
     p.add_argument("--no-record", action="store_true", help="только проверить, не писать в журнал")
+
+    p = sub.add_parser("audit_batch", help="отдельный проход аудита по завершённому "
+                                           "батчу: харнес и модель аудитора задаёт "
+                                           "оператор (docs/batch-mode-design.md §8)")
+    p.add_argument("batch_dir", help="каталог батча results/batch-<таймстемп>/")
+    p.add_argument("--agent", choices=["claude", "zcode", "opencode"], default="opencode",
+                   help="харнес аудитора (по умолчанию opencode — расход учитывается "
+                        "автоматически)")
+    p.add_argument("--model", help="модель аудитора provider/model "
+                                   "(для zcode не поддерживается)")
+    p.add_argument("--only-fail", action="store_true",
+                   help="аудировать только FAIL-ячейки")
+    p.add_argument("--limit", type=int, help="не более N аудитов за проход")
+    p.add_argument("--fresh", action="store_true",
+                   help="повторить аудит, даже если в workspace уже есть <ts>_audit/")
+    p.add_argument("--include-broken", action="store_true",
+                   help="включить timed_out/error-ячейки")
+    p.add_argument("--timeout-min", type=int,
+                   help="лимит аудитора в минутах (по умолчанию 10)")
 
     p = sub.add_parser("sanity", help="verifier на эталонном решении (score должен быть 1.0)")
     p.add_argument("task_id", nargs="?")
@@ -61,7 +106,14 @@ def main():
 
     a = ap.parse_args()
 
-    core.check_journal_writable()  # журнал не должен быть открыт в Excel и т.п.
+    # журнал не должен быть открыт в Excel и т.п. — но проверка нужна только
+    # командам, которые в него пишут; list/snapshot/sanity/run_manual/
+    # audit_batch, а также --no-record и --dry-run работают с открытым журналом
+    records = (a.cmd in ("verify", "run_cli", "run_batch")
+               and not getattr(a, "no_record", False)
+               and not (a.cmd == "run_batch" and a.dry_run and not a.resume))
+    if records:
+        core.check_journal_writable()
 
     if a.cmd == "list":
         core.list_tasks()
@@ -72,6 +124,19 @@ def main():
                           timeout_min=a.timeout_min, force=a.force,
                           record=not a.no_record, agent=a.agent,
                           skip_audit=a.skip_audit)
+    elif a.cmd == "run_batch":
+        sys.exit(core.run_batch(spec=a.spec, suite=a.suite, tasks=a.tasks,
+                                models=a.models, repeat=a.repeat,
+                                timeout_min=a.timeout_min, notes=a.notes,
+                                agent=a.agent, audit=a.audit,
+                                max_cost_usd=a.max_cost_usd,
+                                record=not a.no_record,
+                                dry_run=a.dry_run, resume=a.resume))
+    elif a.cmd == "audit_batch":
+        sys.exit(core.audit_batch(a.batch_dir, agent=a.agent, model=a.model,
+                                  only_fail=a.only_fail, limit=a.limit,
+                                  fresh=a.fresh, include_broken=a.include_broken,
+                                  timeout_min=a.timeout_min))
     elif a.cmd == "verify":
         core.verify_task(a.task_id, a.workspace, a.notes, a.model,
                          record=not a.no_record)

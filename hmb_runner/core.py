@@ -19,6 +19,7 @@ JOURNAL = RESULTS_DIR / "journal.xlsx"
 EXTENSION_ID = "anthropic.claude-code"
 RUN_META_FILE = ".hmb-run.json"     # метаданные прогона внутри workspace
 CLI_SESSION_FILE = ".hmb-session.jsonl"  # stream-json лог сессии CLI (артефакт)
+CLI_EXPORT_FILE = ".hmb-export.json"    # opencode session export (артефакт)
 WS_TS_FORMAT = "%Y%m%dT%H%M%S"  # в имени workspace: без двоеточий, сортируется как время
 WS_NAME_RE = re.compile(r"^(\d{8}T\d{6})-(.+)$")
 ZCODE_PROVIDER_CONFIG = Path.home() / ".zcode" / "v2" / "provider_config.json"
@@ -199,7 +200,10 @@ def usage_checkpoint():
         return
     print("чекпоинт расхода: запишите текущие показатели агента —")
     print("  токены / кредиты / стоимость (и номер запроса),")
-    input("  затем нажмите Enter для продолжения ")
+    try:
+        input("  затем нажмите Enter для продолжения ")
+    except EOFError:  # stdin закрыт (скриптовый запуск с псевдо-tty)
+        print("  (ввод недоступен — пауза фиксации расхода пропущена)")
     print()
 
 
@@ -278,7 +282,8 @@ def _parse_session(path):
         elif t in ("step_start", "step_finish", "tool_use", "text", "reasoning", "error"):
             # opencode (`opencode run --format json`): события {type, timestamp,
             # sessionID, part}; типы не пересекаются с claude/zcode
-            oc["session_id"] = obj.get("sessionID") or oc.get("session_id")
+            if not oc.get("session_id") and obj.get("sessionID"):
+                oc["session_id"] = obj["sessionID"]  # первый = родительская сессия
             ts = obj.get("timestamp")
             if ts:
                 if oc.get("t_first") is None:
@@ -289,12 +294,16 @@ def _parse_session(path):
                 p = obj.get("part") or {}
                 tok = p.get("tokens") or {}
                 cache = tok.get("cache") or {}
-                oc["usage"] = {  # токены последнего шага (у opencode токены считаются на сообщение)
-                    "input_tokens": tok.get("input"),
-                    "output_tokens": tok.get("output"),
-                    "cache_read_input_tokens": cache.get("read"),
-                    "cache_creation_input_tokens": cache.get("write"),
-                }
+                # сумма по шагам (fallback; точный итог сессии приходит из
+                # session export — см. _enrich_metrics_opencode)
+                s = oc.setdefault("tok_sum", {})
+                for k, v in (("input", tok.get("input")),
+                             ("output", tok.get("output")),
+                             ("reasoning", tok.get("reasoning")),
+                             ("cache_read", cache.get("read")),
+                             ("cache_write", cache.get("write"))):
+                    if v:
+                        s[k] = s.get(k, 0) + v
                 if p.get("cost") is not None:
                     oc["cost_usd"] = round((oc.get("cost_usd") or 0) + p["cost"], 4)
             elif t == "text":
@@ -360,6 +369,7 @@ def _parse_session(path):
         dur = None
         if oc.get("t_first") and oc.get("t_last") and oc["t_last"] >= oc["t_first"]:
             dur = round((oc["t_last"] - oc["t_first"]) / 1000, 1)
+        s = oc.get("tok_sum") or {}  # сумма шагов (может быть пустой при сбое CLI)
         metrics = {
             "session_id": oc["session_id"],
             "subtype": None,
@@ -372,11 +382,157 @@ def _parse_session(path):
             "ttft_ms": None,
             "inference_geo": None,
             "speed": None,
-            "usage": oc.get("usage") or {},
+            "usage": {  # сумма шагов; точный итог — из session export
+                "input_tokens": s.get("input"),
+                "output_tokens": s.get("output"),
+                "reasoning_tokens": s.get("reasoning"),
+                "cache_read_input_tokens": s.get("cache_read"),
+                "cache_creation_input_tokens": s.get("cache_write"),
+            },
             "terminal_reason": oc.get("terminal_reason"),
-            "model": None,  # модель в события json не включает — из --model/конфига
+            "model": None,  # факт-модель приходит из session export
             "result_excerpt": (oc.get("result_text") or "")[:300] or None,
         }
+    return metrics
+
+
+# ------------------------------------------------------------------ #
+# opencode session export: факт-модель, итоговые токены, тайминги     #
+# ------------------------------------------------------------------ #
+CLI_EXPORT_TIMEOUT_SEC = 120
+
+
+def _first_session_id(log_path):
+    """Первый sessionID в stream-json логе — родительская сессия прогона
+    (события сабагентов несут свой sessionID и не должны его перебить)."""
+    try:
+        text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get("sessionID"):
+            return obj["sessionID"]
+    return None
+
+
+def _export_name_for(log_name):
+    """Имя файла session export для лога log_name: основной прогон —
+    .hmb-export.json; лог аудита — .hmb-audit-<ts>.export.json (артефакты
+    аудита не перезаписывают артефакты основного прогона)."""
+    return (CLI_EXPORT_FILE if log_name == CLI_SESSION_FILE
+            else f"{Path(log_name).stem}.export.json")
+
+
+def opencode_export_session(ws, log_name=CLI_SESSION_FILE):
+    """`opencode session export <sessionID>` для лога сессии прогона.
+
+    Полный JSON сессии (docs/batch-mode-design.md §2): факт-модель, итоговые
+    токены сессии, стоимость, статус завершения (outcome), тайминги
+    (busy→idle, firstToken), сообщения с моделью/токенами каждого. JSON
+    сохраняется как артефакт workspace (см. _export_name_for) и возвращается;
+    None, если export не удался (нет CLI/сессии, ошибка) — не фатально,
+    метрики останутся из разбора событий лога.
+    """
+    exe = shutil.which("opencode")
+    if not exe:
+        return None
+    log_path = ws / log_name
+    sid = _first_session_id(log_path)
+    if not sid:
+        return None
+    try:
+        r = subprocess.run([exe, "session", "export", sid],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=CLI_EXPORT_TIMEOUT_SEC,
+                           stdin=subprocess.DEVNULL)
+    except Exception:
+        return None
+    try:
+        export = json.loads(r.stdout or "")
+    except ValueError:
+        return None
+    (ws / _export_name_for(log_name)).write_text(
+        json.dumps(export, ensure_ascii=False, indent=2), encoding="utf-8")
+    return export
+
+
+def _enrich_metrics_opencode(metrics, export):
+    """Обогащение метрик opencode-прогона из session export
+    (docs/batch-mode-design.md §5): факт-модель, итоговые токены сессии
+    (разбор событий даёт только шаговые суммы), стоимость, ttft_ms
+    (firstToken−created первого ответа), duration (busy→idle), статус
+    завершения; tokens_by_model — группировка сообщений по модели (подмена
+    модели/сабагенты видны отдельными строками). Значения export
+    приоритетны, отсутствующие поля metrics не трогаются. Возвращает metrics.
+    """
+    info = export.get("info") or {}
+    mdl = info.get("model") or {}
+    if mdl.get("id"):
+        m = f"{mdl.get('providerID', '?')}/{mdl['id']}"
+        variant = mdl.get("variant")
+        if variant and variant != "default":
+            m += f"#{variant}"
+        metrics["model"] = m
+    tok = info.get("tokens") or {}
+    if tok:
+        cache = tok.get("cache") or {}
+        metrics["usage"] = {
+            "input_tokens": tok.get("input"),
+            "output_tokens": tok.get("output"),
+            "reasoning_tokens": tok.get("reasoning"),
+            "cache_read_input_tokens": cache.get("read"),
+            "cache_creation_input_tokens": cache.get("write"),
+        }
+    if info.get("cost") is not None:
+        metrics["cost_usd"] = info["cost"]
+    outcome = info.get("outcome")
+    if outcome:
+        if not metrics.get("terminal_reason"):
+            metrics["terminal_reason"] = outcome
+        if outcome != "succeeded":
+            metrics["is_error"] = True
+    t = info.get("time") or {}
+    if t.get("busy") and t.get("idle") and t["idle"] >= t["busy"]:
+        metrics["duration_sec"] = round((t["idle"] - t["busy"]) / 1000, 1)
+    by_model = {}
+    first_ttft = None
+    for msg in export.get("messages") or []:
+        if msg.get("type") != "assistant":
+            continue
+        mt = msg.get("time") or {}
+        ft, cr = mt.get("firstToken"), mt.get("created")
+        if first_ttft is None and ft and cr and ft >= cr:
+            first_ttft = ft - cr
+        mm = msg.get("model") or {}
+        if not mm.get("id"):
+            continue
+        key = f"{mm.get('providerID', '?')}/{mm['id']}"
+        if mm.get("variant") and mm["variant"] != "default":
+            key += f"#{mm['variant']}"
+        tk = msg.get("tokens") or {}
+        mc = tk.get("cache") or {}
+        row = by_model.setdefault(key, {"in": 0, "out": 0, "reasoning": 0,
+                                        "cache_read": 0, "cache_write": 0,
+                                        "cost": 0.0})
+        for k, v in (("in", tk.get("input")), ("out", tk.get("output")),
+                     ("reasoning", tk.get("reasoning")),
+                     ("cache_read", mc.get("read")),
+                     ("cache_write", mc.get("write"))):
+            if v:
+                row[k] += v
+        if msg.get("cost") is not None:
+            row["cost"] = round(row["cost"] + msg["cost"], 6)
+    if first_ttft is not None:
+        metrics["ttft_ms"] = first_ttft
+    if by_model:
+        metrics["tokens_by_model"] = by_model
     return metrics
 
 
@@ -442,6 +598,10 @@ def run_cli_agent(cfg, ws, model=None, timeout_min=None, agent="claude",
         if not readonly:
             cmdline += ["--auto"]  # без него headless отклоняет любые разрешения
         cmdline += ["--thinking"]
+        # сессии прогонов не должны замусоривать список сессий opencode:
+        # заголовок для опознания + архив (export архивной сессии работает —
+        # проверено 2026-12-17)
+        cmdline += ["--title", f"hmb {cfg.get('id')}", "--archived"]
         if model:
             cmdline += ["--model", model]
         stdin_src = None  # промпт уходит через stdin (fin ниже)
@@ -492,7 +652,12 @@ def run_cli_agent(cfg, ws, model=None, timeout_min=None, agent="claude",
     if err:
         print("stderr CLI (хвост):")
         print("\n".join(err.splitlines()[-10:]))
-    metrics = _parse_session(ws / CLI_SESSION_FILE)
+    metrics = _parse_session(ws / log_name)  # у audit — лог аудита, не основного прогона
+    if agent == "opencode":
+        # session export: факт-модель, итоговые токены сессии, ttft, duration
+        export = opencode_export_session(ws, log_name)
+        if export:
+            metrics = _enrich_metrics_opencode(metrics, export)
     if metrics.get("duration_sec") is None:  # zcode длительность иногда не отдаёт
         metrics["duration_sec"] = round(wall_sec, 1)
     if timed_out:
@@ -501,8 +666,14 @@ def run_cli_agent(cfg, ws, model=None, timeout_min=None, agent="claude",
 
 
 def run_cli_task(task_id, model=None, notes=None, timeout_min=None,
-                 force=False, record=True, agent="claude", skip_audit=False):
-    """Автоматический прогон: workspace + headless-агент + verifier + журнал."""
+                 force=False, record=True, agent="claude", skip_audit=False,
+                 quiet=False):
+    """Автоматический прогон: workspace + headless-агент + verifier + журнал.
+
+    quiet (batch mode) — без шапки прогона, WARNING и чекпоинта расхода:
+    серия сама печатает компактную строку ячейки (docs/batch-mode-design.md
+    §9). Возвращает rec (запись verify), а не passed.
+    """
     task_dir, cfg = find_task(task_id)
     ws = workspace_dir(task_id)
     if ws.exists() and not force:
@@ -526,29 +697,30 @@ def run_cli_task(task_id, model=None, notes=None, timeout_min=None,
     prompt = (cfg.get("prompt") or "").rstrip() + "\n"
     (ws / "_prompt.txt").write_text(prompt, encoding="utf-8")
 
-    print(f"workspace : {ws}")
-    print(f"задача    : {task_id} [{cfg.get('category')} / {cfg.get('difficulty')}, "
-          f"лимит {cfg.get('time_limit_min')} мин]")
-    print(f"агент     : {agent}")
-    print(f"версии    : cli {versions['cli']} | python {versions['python']}"
-          + (f" | zcode {versions.get('zcode_cli')}" if agent == "zcode" else "")
-          + (f" | opencode {versions.get('opencode_cli')}" if agent == "opencode" else "")
-          + (f" | модель {model}" if model else ""))
-    print("=" * 70)
-    if agent == "claude":
-        print("WARNING: агент запускается с --dangerously-skip-permissions.")
-    elif agent == "zcode":
-        print("WARNING: агент zcode работает в режиме yolo (дефолт для -p),")
-        print("  подтверждения тоже не запрашиваются.")
-    else:  # opencode
-        print("WARNING: агент opencode запускается с --auto — разрешения")
-        print("  (shell, запись файлов) авто-подтверждаются без вопросов.")
-    print("  Подтверждения не запрашиваются: shell-команды, запись и удаление")
-    print("  файлов выполняются свободно, ограничение — только таймаут задачи.")
-    print("  Рекомендуется изоляция (контейнер/VM); workspace:", ws)
-    print("=" * 70)
-    print()
-    usage_checkpoint()
+    if not quiet:
+        print(f"workspace : {ws}")
+        print(f"задача    : {task_id} [{cfg.get('category')} / {cfg.get('difficulty')}, "
+              f"лимит {cfg.get('time_limit_min')} мин]")
+        print(f"агент     : {agent}")
+        print(f"версии    : cli {versions['cli']} | python {versions['python']}"
+              + (f" | zcode {versions.get('zcode_cli')}" if agent == "zcode" else "")
+              + (f" | opencode {versions.get('opencode_cli')}" if agent == "opencode" else "")
+              + (f" | модель {model}" if model else ""))
+        print("=" * 70)
+        if agent == "claude":
+            print("WARNING: агент запускается с --dangerously-skip-permissions.")
+        elif agent == "zcode":
+            print("WARNING: агент zcode работает в режиме yolo (дефолт для -p),")
+            print("  подтверждения тоже не запрашиваются.")
+        else:  # opencode
+            print("WARNING: агент opencode запускается с --auto — разрешения")
+            print("  (shell, запись файлов) авто-подтверждаются без вопросов.")
+        print("  Подтверждения не запрашиваются: shell-команды, запись и удаление")
+        print("  файлов выполняются свободно, ограничение — только таймаут задачи.")
+        print("  Рекомендуется изоляция (контейнер/VM); workspace:", ws)
+        print("=" * 70)
+        print()
+        usage_checkpoint()
 
     metrics, timed_out, hmb_sec = run_cli_agent(cfg, ws, model=model,
                                                 timeout_min=timeout_min,
@@ -558,18 +730,669 @@ def run_cli_task(task_id, model=None, notes=None, timeout_min=None,
     meta["hmb_sec"] = hmb_sec
     (ws / RUN_META_FILE).write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    print()
-    if metrics.get("num_turns") is not None:
-        print(f"агент: {metrics['num_turns']} шагов, "
-              f"{metrics.get('duration_sec')} с, "
-              f"terminal_reason={metrics.get('terminal_reason')}")
-    print(f"время (замер runner'а): {hmb_sec} с")
-    model = model or metrics.get("model")  # zcode: модель из лога сессии
+    if not quiet:
+        print()
+        if metrics.get("num_turns") is not None:
+            print(f"агент: {metrics['num_turns']} шагов, "
+                  f"{metrics.get('duration_sec')} с, "
+                  f"terminal_reason={metrics.get('terminal_reason')}")
+        print(f"время (замер runner'а): {hmb_sec} с")
+    requested_model = model  # заявленная (--model/конфиг) — колонка model_requested
+    model = metrics.get("model") or model  # факт (opencode: export; zcode: лог сессии)
     rec = verify_task(task_id, workspace=str(ws), notes=notes, model=model,
-                      record=record, metrics=metrics)
+                      record=record, metrics=metrics,
+                      model_requested=requested_model, quiet=quiet)
     if not skip_audit:
         audit_task(task_dir, cfg, ws, agent=agent, model=model, rec=rec)
-    return rec.get("passed")
+    return rec
+
+
+# ------------------------------------------------------------------ #
+# batch mode: серия «задачи × модели» одним запуском                  #
+# (docs/batch-mode-design.md §3–§4; харнес opencode — учёт расхода    #
+# автоматический, без usage_checkpoint)                               #
+# ------------------------------------------------------------------ #
+BATCH_SPEC_FILE = "batch.yaml"      # нормализованная спецификация в каталоге батча
+BATCH_STATE_FILE = "state.jsonl"    # строка на завершённую ячейку (дозапись)
+BATCH_CELL_PAUSE_SEC = 1.1          # между ячейками: коллизия имени workspace
+
+
+def _batch_cells(task_ids, model_list, repeat):
+    """Матрица task × model × repeat; обход — round-robin по моделям внутри
+    каждой (repeat, задача): дрейф условий машины за серию (фон, троттлинг
+    провайдера) бьёт по всем моделям одинаково, а не по одной (§3)."""
+    cells = []
+    seq = 0
+    for rep in range(1, (repeat or 1) + 1):
+        for task_id in task_ids:
+            for model in model_list:
+                seq += 1
+                cells.append({"seq": seq, "task_id": task_id,
+                              "model": model, "repeat": rep})
+    return cells
+
+
+def _read_jsonl(path):
+    """Строки jsonl-файла как список dict'ов (мусор игнорируется)."""
+    rows = []
+    p = Path(path)
+    if not p.exists():
+        return rows
+    for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    return rows
+
+
+def _batch_state_row(cell, rec=None, error=None):
+    """Строка state.jsonl для ячейки: статус, score/checks/verifier_tail
+    (материал для отдельного прохода аудита — §8), метрики из session export."""
+    rec = rec or {}
+    m = rec.get("metrics") or {}
+    usage = m.get("usage") or None
+    timed = bool(m.get("timed_out"))
+    # сбой агента/провайдера: явный error-событие или лог без сессии вообще
+    # (CLI упал до первого события)
+    errored = (bool(m.get("is_error")) or not m.get("session_id")) and not timed
+    return {
+        "ts_utc": now_utc(),
+        "seq": cell["seq"],
+        "repeat": cell["repeat"],
+        "task_id": cell["task_id"],
+        "model": cell["model"],              # заявленная
+        "workspace": rec.get("workspace"),
+        "status": "error" if error else ("timed_out" if timed
+                                         else ("error" if errored else "ok")),
+        "score": rec.get("score"),
+        "passed": rec.get("passed"),
+        "verifier_suspect": rec.get("verifier_suspect"),
+        "checks": rec.get("checks"),
+        "verifier_tail": rec.get("verifier_tail"),
+        "hmb_sec": rec.get("hmb_sec"),
+        "num_turns": m.get("num_turns"),
+        "model_actual": rec.get("model"),    # факт (session export)
+        "tokens": usage,
+        "tokens_by_model": m.get("tokens_by_model"),
+        "cost_usd": m.get("cost_usd"),
+        "error": str(error) if error else None,
+    }
+
+
+def _append_state(state_path, row):
+    with open(state_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def run_batch(spec=None, suite=None, tasks=None, models=None, repeat=None,
+              timeout_min=None, notes=None, agent=None, audit=None,
+              max_cost_usd=None, record=True, dry_run=False, resume=None):
+    """Серия прогонов: матрица «задачи × модели × repeat» на харнесе opencode
+    (docs/batch-mode-design.md §3–§4). Ячейка = обычный run_cli_task в тихом
+    режиме (без чекпоинта расхода и шапки прогона: токены/стоимость/факт-модель
+    берутся из session export, §5). Каждая завершённая ячейка дописывается в
+    <каталог батча>/state.jsonl, так что `--resume <каталог>` докручивает
+    недостающее (крах процесса и Ctrl+C безопасны). Ошибка одной ячейки серию
+    не останавливает. Спецификация — флаги или --spec/--suite yaml
+    (CLI-флаги приоритетнее полей файла).
+
+    Возвращает код выхода: 0 — все ячейки завершились (FAIL по score — тоже
+    завершённое измерение), 1 — есть ошибки ячеек, 2 — остановлено по бюджету
+    (--max-cost-usd), 130 — прервано оператором (продолжение — --resume).
+    """
+    if resume:
+        bdir = Path(resume).resolve()
+        if not (bdir / BATCH_SPEC_FILE).exists():
+            die(f"в каталоге батча нет {BATCH_SPEC_FILE}: {bdir / BATCH_SPEC_FILE}")
+        data = load_yaml(bdir / BATCH_SPEC_FILE) or {}
+        cells = [c for c in (data.get("cells") or []) if isinstance(c, dict)]
+        if not cells:
+            die(f"в {bdir / BATCH_SPEC_FILE} нет ячеек")
+        agent = agent or data.get("agent") or "opencode"
+        models = list(data.get("models") or [])
+        tasks = list(data.get("tasks") or [])
+        repeat = int(data.get("repeat") or 1)
+        if timeout_min is None:
+            timeout_min = data.get("timeout_min")
+        if audit is None:
+            audit = bool(data.get("audit"))
+        if max_cost_usd is None:
+            max_cost_usd = data.get("max_cost_usd") or 0
+        if notes is None:
+            notes = data.get("notes")
+        done = {r["seq"] for r in _read_jsonl(bdir / BATCH_STATE_FILE)
+                if r.get("seq") is not None}
+        print(f"resume батча {bdir.name}: готово {len(done)}/{len(cells)}, "
+              f"осталось {len(cells) - len(done)}")
+        print()
+    else:
+        data = {}
+        if spec:
+            spath = Path(spec)
+            if not spath.exists():
+                spath = ROOT / "suites" / f"{spec}.yaml"
+            if not spath.exists():
+                die(f"spec не найден: {spec} (и {spath})")
+            data = load_yaml(spath) or {}
+            if data.get("suite") and not (tasks or data.get("tasks")):
+                suite = data["suite"]  # spec ссылается на набор задач
+        if suite:
+            fpath = Path(suite)
+            if not fpath.exists():
+                fpath = ROOT / "suites" / f"{suite}.yaml"
+            if not fpath.exists():
+                die(f"suite не найден: {suite} (и {fpath})")
+            sdata = load_yaml(fpath) or {}
+            tasks = tasks or sdata.get("tasks") or []
+        task_ids = list(tasks or data.get("tasks") or [])
+        models = list(models or data.get("models") or [])
+        agent = agent or data.get("agent") or "opencode"
+        repeat = repeat or data.get("repeat") or 1
+        if timeout_min is None:
+            timeout_min = data.get("timeout_min")
+        if audit is None:
+            audit = bool(data.get("audit"))
+        if max_cost_usd is None:
+            max_cost_usd = data.get("max_cost_usd") or 0
+        if notes is None:
+            notes = data.get("notes")
+        if agent != "opencode":
+            die("batch mode v1 работает только с --agent opencode: у claude/zcode "
+                "расход виден только на дашборде провайдера — серия без оператора "
+                "не измеряется (docs/batch-mode-design.md §3)")
+        if not models:
+            die("укажи модели: --models <provider/model ...> (или models: в spec)")
+        if not task_ids:
+            die("укажи задачи: --tasks <id ...> / --suite <имя> / --spec <файл> "
+                "(или tasks: в spec)")
+        for t in task_ids:  # fail fast: несуществующий id ронял бы ячейку
+            find_task(t)
+        for mdl in models:
+            if "/" not in str(mdl):
+                die(f"модель без провайдера: {mdl} (формат provider/model)")
+        if not shutil.which("opencode"):
+            die("CLI не найден: opencode (проверь `python -m hmb_runner snapshot`)")
+        cells = _batch_cells(task_ids, models, repeat)
+        if dry_run:
+            print(f"batch (dry-run): {len(cells)} прогонов "
+                  f"({len(task_ids)} задач × {len(models)} моделей × {repeat} повтора), "
+                  f"агент {agent}"
+                  + (f", бюджет ${max_cost_usd:g}" if max_cost_usd else "")
+                  + (f", аудит ячеек" if audit else ""))
+            for c in cells:
+                print(f"  {c['seq']:3}. {c['task_id']} × {c['model']} (rep {c['repeat']})")
+            return 0
+        bdir = RESULTS_DIR / f"batch-{datetime.now().strftime(WS_TS_FORMAT)}"
+        if bdir.exists():
+            die(f"каталог батча уже существует: {bdir}\n  (два запуска в одну секунду?)")
+        bdir.mkdir(parents=True)
+        batch_spec = {
+            "name": bdir.name, "created_utc": now_utc(), "host": host_name(),
+            "agent": agent, "tasks": task_ids, "models": models,
+            "repeat": repeat, "timeout_min": timeout_min, "audit": bool(audit),
+            "max_cost_usd": max_cost_usd, "notes": notes,
+            "versions": snapshot_versions(), "cells": cells,
+        }
+        try:
+            import yaml
+            (bdir / BATCH_SPEC_FILE).write_text(
+                yaml.safe_dump(batch_spec, allow_unicode=True, sort_keys=False),
+                encoding="utf-8")
+        except ImportError:
+            die("нужен PyYAML: pip install pyyaml")
+        done = set()
+        print(f"batch: {len(cells)} прогонов ({len(task_ids)} задач × "
+              f"{len(models)} моделей × {repeat} повтора), агент {agent}")
+        print(f"каталог : {bdir}")
+        print(f"журнал  : {'пишется' if record else 'не пишется (--no-record)'}"
+              + (", аудит ячеек: включён (--audit)" if audit
+                 else ", аудит ячеек: выключен")
+              + (f", бюджет: ${max_cost_usd:g}" if max_cost_usd
+                 else ", бюджет: без лимита"))
+        print("WARNING: каждая ячейка — headless-прогон opencode с --auto:")
+        print("  разрешения (shell, запись файлов) авто-подтверждаются без")
+        print("  вопросов. Рекомендуется изоляция (контейнер/VM).")
+        print("=" * 70)
+        print()
+
+    state_path = bdir / BATCH_STATE_FILE
+    t0 = time.monotonic()
+    spent = 0.0
+    n_err = n_timed = 0
+    first_action = True
+    try:
+        for i, cell in enumerate(cells, 1):
+            if cell["seq"] in done:
+                print(f"[{i}/{len(cells)}] seq {cell['seq']} — готово ранее, пропуск")
+                continue
+            if max_cost_usd and spent >= max_cost_usd:
+                print()
+                print(f"СТОП по бюджету: накоплено ${spent:.2f} >= ${max_cost_usd:g} — "
+                      f"не выполнено ячеек: {1 + len(cells) - i}")
+                print(f"продолжение серии: python -m hmb_runner run_batch "
+                      f"--resume \"{bdir}\"")
+                return 2
+            if not first_action:
+                time.sleep(BATCH_CELL_PAUSE_SEC)  # коллизия имени workspace
+            first_action = False
+            print(f"[{i}/{len(cells)}] {cell['task_id']} × {cell['model']} "
+                  f"(rep {cell['repeat']})")
+            sys.stdout.flush()
+            cell_notes = f"batch:{bdir.name} rep{cell['repeat']}"
+            if notes:
+                cell_notes += f" | {notes}"
+            try:
+                rec = run_cli_task(cell["task_id"], model=cell["model"],
+                                   notes=cell_notes, timeout_min=timeout_min,
+                                   force=True, record=record, agent=agent,
+                                   skip_audit=not audit, quiet=True)
+            except (SystemExit, Exception) as e:  # die()/сбой ячейки серию не роняют
+                n_err += 1
+                print(f"    ОШИБКА: {e}")
+                _append_state(state_path,
+                              _batch_state_row(cell, error=e))
+                continue
+            m = rec.get("metrics") or {}
+            usage = m.get("usage") or {}
+            cost = m.get("cost_usd") or 0
+            if isinstance(cost, (int, float)):
+                spent += cost
+            timed = bool(m.get("timed_out"))
+            errored = (bool(m.get("is_error")) or not m.get("session_id")) and not timed
+            if timed:
+                n_timed += 1
+            if errored:
+                n_err += 1
+            tok = (usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0)
+            fail_names = [name for ok, name, _ in (rec.get("checks") or []) if not ok]
+            line = (f"    {'PASS' if rec.get('passed') else 'FAIL'} "
+                    f"score={rec.get('score')} | {rec.get('hmb_sec')} с | "
+                    f"{tok / 1000:.1f}k tok | ${cost:g}")
+            if fail_names:
+                line += " | FAIL: " + ", ".join(fail_names[:3]) \
+                        + ("…" if len(fail_names) > 3 else "")
+            if errored:
+                line += " | ОШИБКА АГЕНТА"
+            if rec.get("verifier_suspect"):
+                line += " | verifier_suspect!"
+            print(line)
+            _append_state(state_path, _batch_state_row(cell, rec=rec))
+    except KeyboardInterrupt:
+        print()
+        print(f"прервано оператором. Продолжение серии: "
+              f"python -m hmb_runner run_batch --resume \"{bdir}\"")
+        return 130
+    elapsed = time.monotonic() - t0
+    n_done = sum(1 for c in cells if c["seq"] not in done) - n_err - n_timed
+    print()
+    print("=" * 70)
+    print(f"итог: ok {n_done}, timed_out {n_timed}, error {n_err}"
+          + (f", ранее готово {len(done)}" if done else "")
+          + f" | ${spent:g} | {int(elapsed) // 60} мин {int(elapsed) % 60} с")
+    print(f"state: {state_path}")
+    _print_score_matrix(tasks or data.get("tasks") or [], models, state_path)
+    summary = write_batch_summary(bdir)
+    if summary:
+        print(f"сводка: {summary}")
+    return 1 if n_err else 0
+
+
+# ------------------------------------------------------------------ #
+# batch mode, шаг 3: сводка task × model (summary.jsonl + summary.xlsx) #
+# ------------------------------------------------------------------ #
+def _median(vals):
+    vals = sorted(v for v in vals if v is not None)
+    if not vals:
+        return None
+    n = len(vals)
+    mid = n // 2
+    return vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) / 2
+
+
+def _aggregate_batch(rows):
+    """Группировка строк state.jsonl по (task_id, model) → агрегаты ячейки
+    матрицы: медианы score/времени/шагов, pass@1, суммы токенов и стоимости,
+    счётчики статусов. Ячейки без завершённых прогонов — None-агрегаты."""
+    groups = {}
+    for r in rows:
+        key = (r.get("task_id"), r.get("model"))
+        groups.setdefault(key, []).append(r)
+    agg = {}
+    for key, grp in groups.items():
+        scored = [r for r in grp if r.get("score") is not None
+                  and r.get("status") != "error"]
+        usage_rows = [r.get("tokens") or {} for r in grp]
+        agg[key] = {
+            "runs": len(grp),
+            "ok": sum(1 for r in grp if r.get("status") == "ok"),
+            "timed_out": sum(1 for r in grp if r.get("status") == "timed_out"),
+            "error": sum(1 for r in grp if r.get("status") == "error"),
+            "score_median": _median([r.get("score") for r in scored]),
+            "pass_rate": (sum(1 for r in scored if r.get("passed")) / len(scored)
+                          if scored else None),
+            "hmb_sec_median": _median([r.get("hmb_sec") for r in grp]),
+            "num_turns_median": _median([r.get("num_turns") for r in grp]),
+            "tokens_in_sum": sum((u.get("input_tokens") or 0) for u in usage_rows),
+            "tokens_out_sum": sum((u.get("output_tokens") or 0) for u in usage_rows),
+            "cost_sum": sum(r.get("cost_usd") or 0 for r in grp),
+        }
+    return agg
+
+
+def _print_score_matrix(task_ids, models, state_path):
+    """Консольная матрица score (медиана по ячейкам) после серии."""
+    rows = _read_jsonl(state_path)
+    agg = _aggregate_batch(rows)
+    if not agg or not models:
+        return
+    w = max([len(str(m)) for m in models] + [8]) + 2
+    print("матрица score (медиана; «—» — нет завершённых прогонов):")
+    print("  " + f"{'задача':30}" + "".join(f"{str(m):>{w}}" for m in models))
+    for t in task_ids:
+        cells_txt = ""
+        for m in models:
+            a = agg.get((t, m))
+            score = a.get("score_median") if a else None
+            mark = "!" if a and (a.get("error") or a.get("timed_out")) else ""
+            cells_txt += f"{('—' if score is None else f'{score:.2f}{mark}'):>{w}}"
+        print("  " + f"{str(t):30}" + cells_txt)
+    print()
+
+
+def write_batch_summary(bdir):
+    """Сводка батча (docs/batch-mode-design.md §6–§7): summary.jsonl
+    (агрегаты task × model) и summary.xlsx:
+    - лист «Матрица» — блоки метрик (строки) × модели (колонки): score
+      (медиана + счёт PASS), pass@1 (при repeat > 1), медианы времени/шагов,
+      суммы токенов и стоимости, счётчики статусов; прочерк «—» — нет данных;
+    - лист «Прогоны» — long-format: строка на ячейку state.jsonl;
+    - лист «Ошибки» — ячейки timed_out/error с причиной;
+    - лист «Аудит» — вердикты из audit.jsonl (если аудит уже проводился).
+    Перезаписывается при каждом вызове (run_batch / audit_batch / resume) —
+    это регенерация, история в state.jsonl/audit.jsonl не трогается.
+    Возвращает путь xlsx или None (нет openpyxl).
+    """
+    bdir = Path(bdir)
+    rows = _read_jsonl(bdir / BATCH_STATE_FILE)
+    spec = load_yaml(bdir / BATCH_SPEC_FILE) or {}
+    task_ids = list(spec.get("tasks") or [])
+    models = list(spec.get("models") or [])
+    repeat = int(spec.get("repeat") or 1)
+    for r in rows:  # ячейки вне spec (на всякий случай) — в хвост матриц
+        if r.get("task_id") not in task_ids:
+            task_ids.append(r["task_id"])
+        if r.get("model") not in models:
+            models.append(r["model"])
+    agg = _aggregate_batch(rows)
+
+    agg_rows = []
+    for t in task_ids:
+        for m in models:
+            a = agg.get((t, m))
+            if not a:
+                continue
+            agg_rows.append(dict(a, task_id=t, model=m))
+    summary_path = bdir / "summary.jsonl"
+    with open(summary_path, "w", encoding="utf-8") as f:
+        for a in agg_rows:
+            f.write(json.dumps(a, ensure_ascii=False) + "\n")
+
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Font
+    except ImportError:
+        print("внимание: openpyxl не установлен — summary.xlsx не создан "
+              "(pip install openpyxl)")
+        return None
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Матрица"
+    header_rows = []
+
+    def block(label, fmt):
+        """Блок метрики: заголовок (модели в колонках) + строка на задачу."""
+        ws.append((label, *[str(m) for m in models]))
+        header_rows.append(ws.max_row)
+        for t in task_ids:
+            ws.append((str(t), *[fmt(agg.get((t, m))) for m in models]))
+        ws.append(())
+
+    block("score (медиана)",
+          lambda a: "—" if not a or a.get("score_median") is None
+          else f"{a['score_median']:.2f}")
+    if repeat > 1:
+        block("pass@1",
+              lambda a: "—" if not a or a.get("pass_rate") is None
+              else f"{a['pass_rate']:.2f}")
+    block("медиана времени, с",
+          lambda a: "—" if not a or a.get("hmb_sec_median") is None
+          else round(float(a["hmb_sec_median"]), 1))
+    block("медиана шагов",
+          lambda a: "—" if not a or a.get("num_turns_median") is None
+          else round(float(a["num_turns_median"]), 0))
+    block("токены in+out, k",
+          lambda a: "—" if not a
+          else round((a["tokens_in_sum"] + a["tokens_out_sum"]) / 1000, 1))
+    block("стоимость, $",
+          lambda a: "—" if not a else round(float(a["cost_sum"]), 4))
+    block("прогонов ok/timed/error",
+          lambda a: "—" if not a else f"{a['ok']}/{a['timed_out']}/{a['error']}")
+    for r in header_rows:
+        for cell in ws[r]:
+            cell.font = Font(bold=True)
+    ws.column_dimensions["A"].width = 26
+    for i in range(len(models)):
+        ws.column_dimensions[ws.cell(row=1, column=i + 2).column_letter].width = \
+            min(40, max(12, len(str(models[i])) + 2))
+
+    ws2 = wb.create_sheet("Прогоны")
+    hdr = ["seq", "rep", "task", "model", "status", "score", "passed", "hmb_sec",
+           "steps", "tok_in", "tok_out", "tok_reasoning", "tok_cache_read",
+           "tok_cache_write", "cost_usd", "model_actual", "workspace", "error"]
+    ws2.append(hdr)
+    for r in rows:
+        u = r.get("tokens") or {}
+        ws2.append([
+            r.get("seq"), r.get("repeat"), r.get("task_id"), r.get("model"),
+            r.get("status"), r.get("score"), r.get("passed"), r.get("hmb_sec"),
+            r.get("num_turns"),
+            u.get("input_tokens"), u.get("output_tokens"),
+            u.get("reasoning_tokens"), u.get("cache_read_input_tokens"),
+            u.get("cache_creation_input_tokens"),
+            r.get("cost_usd"), r.get("model_actual"),
+            r.get("workspace"), r.get("error"),
+        ])
+    for cell in ws2[1]:
+        cell.font = Font(bold=True)
+    for col, width in (("A", 6), ("B", 6), ("C", 26), ("D", 34), ("E", 10),
+                       ("F", 8), ("G", 8), ("H", 9), ("I", 8), ("T", 20),
+                       ("R", 60)):
+        ws2.column_dimensions[col].width = width
+
+    ws3 = wb.create_sheet("Ошибки")
+    ws3.append(("seq", "task", "model", "status", "причина"))
+    broken = [r for r in rows if r.get("status") in ("error", "timed_out")
+              or r.get("verifier_suspect")]
+    if broken:
+        for r in broken:
+            ws3.append((r.get("seq"), r.get("task_id"), r.get("model"),
+                        r.get("status"),
+                        r.get("error") or ("timed_out" if r.get("status") == "timed_out"
+                                           else "verifier_suspect")))
+    else:
+        ws3.append(("нет", "", "", "", ""))
+    for cell in ws3[1]:
+        cell.font = Font(bold=True)
+    ws3.column_dimensions["E"].width = 80
+
+    audit_rows = _read_jsonl(bdir / "audit.jsonl")
+    if audit_rows:
+        ws4 = wb.create_sheet("Аудит")
+        ws4.append(("ts_utc", "task", "model (прогон)", "аудитор", "модель аудитора",
+                    "вердикт", "cost_usd", "workspace"))
+        for r in audit_rows:
+            ws4.append((r.get("ts_utc"), r.get("task_id"), r.get("model_run"),
+                        r.get("agent_audit"), r.get("model_audit"),
+                        r.get("verdict"), r.get("cost_usd"), r.get("workspace")))
+        for cell in ws4[1]:
+            cell.font = Font(bold=True)
+        ws4.column_dimensions["G"].width = 12
+        ws4.column_dimensions["H"].width = 60
+
+    path = bdir / "summary.xlsx"
+    wb.save(path)
+    return path
+
+
+# ------------------------------------------------------------------ #
+# batch mode, шаг 4: audit_batch — отдельный проход аудита по батчу    #
+# (docs/batch-mode-design.md §8: харнес и модель аудитора задаёт       #
+# оператор; расход аудитора учитывается отдельно от измеряемых ячеек)  #
+# ------------------------------------------------------------------ #
+AUDIT_STATE_FILE = "audit.jsonl"    # в каталоге батча: строка на аудит ячейки
+
+
+def _parse_verdict(audit_md_path):
+    """Вердикт из audit.md: «несправедливо» проверяется раньше «справедливо» —
+    это подстрока (§8). Вернёт справедливо|несправедливо|unknown."""
+    try:
+        text = Path(audit_md_path).read_text(encoding="utf-8",
+                                             errors="replace").lower()
+    except OSError:
+        return "unknown"
+    if "несправедливо" in text:
+        return "несправедливо"
+    if "справедливо" in text:
+        return "справедливо"
+    return "unknown"
+
+
+def audit_batch(batch_dir, agent=None, model=None, only_fail=False, limit=None,
+                fresh=False, include_broken=False, timeout_min=None):
+    """Отдельный проход аудита по завершённому батчу (§8): перепроверка
+    вердиктов verifier'а выбранным оператором харнесом/моделью (могут
+    отличаться от измеряемых). Ячейки: status ok (FAIL-сначала при
+    --only-fail); timed_out/error — с --include-broken; уже аудированные
+    (в workspace есть <ts>_audit/) пропускаются, --fresh — повторить.
+    Результаты — audit.jsonl в каталоге батча (расход аудитора отдельно от
+    измеряемых ячеек!) + лист «Аудит» в пересобранной summary.xlsx.
+    usage_checkpoint — один на проход и только для не-opencode аудитора
+    (у opencode расход автоматический из session export).
+    Возвращает код выхода: 0 — аудиты выполнены, 1 — есть ошибки аудита.
+    """
+    bdir = Path(batch_dir).resolve()
+    if not (bdir / BATCH_SPEC_FILE).exists():
+        die(f"в каталоге батча нет {BATCH_SPEC_FILE}: {bdir / BATCH_SPEC_FILE}")
+    state_rows = _read_jsonl(bdir / BATCH_STATE_FILE)
+    if not state_rows:
+        die(f"в батче нет завершённых ячеек ({bdir / BATCH_STATE_FILE})")
+    agent = agent or "opencode"
+    if agent == "zcode" and model:
+        die("у headless `zcode -p` нет флага --model: модель (и effort) задаётся "
+            f"в самом ZCode (/model, /effort); сейчас там: "
+            f"{zcode_default_model() or 'не задана'}")
+    if agent == "opencode" and not model:
+        model = opencode_default_model()
+
+    selected = [r for r in state_rows
+                if r.get("status") == "ok"
+                or (include_broken and r.get("status") in ("timed_out", "error"))]
+    if only_fail:
+        selected = [r for r in selected if r.get("passed") is False]
+    if limit:
+        selected = selected[:limit]
+    todo, skipped_audited, skipped_ws = [], 0, 0
+    for r in selected:
+        wsp = r.get("workspace")
+        if not wsp or not Path(wsp).exists():
+            skipped_ws += 1
+            continue
+        if not fresh and any(Path(wsp).glob(f"*{AUDIT_DIRNAME}")):
+            skipped_audited += 1
+            continue
+        todo.append(r)
+    if not todo:
+        print(f"аудировать нечего: ячеек выбрано {len(selected)}, "
+              f"уже аудировано {skipped_audited}, workspace отсутствует {skipped_ws}")
+        return 0
+    print(f"audit_batch: {len(todo)} аудитов агентом {agent}"
+          + (f" модель {model}" if model else "") + f", батч {bdir.name}")
+    if skipped_audited or skipped_ws:
+        print(f"  пропущены: уже аудировано {skipped_audited}, "
+              f"workspace отсутствует {skipped_ws} (--fresh — повторить)")
+    print("=" * 70)
+    print()
+    if agent != "opencode":  # расход аудитора виден только на дашборде
+        usage_checkpoint()
+    audit_path = bdir / AUDIT_STATE_FILE
+    n_err = 0
+    for i, r in enumerate(todo, 1):
+        wsp = Path(r["workspace"])
+        print(f"[{i}/{len(todo)}] {r.get('task_id')} × {r.get('model')} "
+              f"(score {r.get('score')}) — аудитор {agent}"
+              + (f"/{model}" if model else ""))
+        sys.stdout.flush()
+        rec = {k: r.get(k) for k in ("task_id", "score", "passed",
+                                     "verifier_suspect", "checks", "verifier_tail")}
+        try:
+            task_dir, cfg = find_task(r["task_id"])
+            res = audit_task(task_dir, cfg, wsp, agent=agent, model=model,
+                             rec=rec, timeout_min=timeout_min, checkpoint=False)
+        except (SystemExit, Exception) as e:
+            n_err += 1
+            print(f"    ОШИБКА АУДИТА: {e}")
+            _append_state(audit_path, {
+                "ts_utc": now_utc(), "workspace": str(wsp),
+                "task_id": r.get("task_id"), "model_run": r.get("model"),
+                "status_run": r.get("status"), "agent_audit": agent,
+                "model_audit": model, "verdict": "unknown",
+                "error": str(e),
+            })
+            continue
+        m = (res or {}).get("metrics") or {}
+        verdict = _parse_verdict(Path(res["audit_dir"]) / "audit.md")
+        print(f"    вердикт: {verdict} | {m.get('duration_sec')} с | "
+              f"{(m.get('usage') or {}).get('input_tokens')} in / "
+              f"{(m.get('usage') or {}).get('output_tokens')} out tok | "
+              f"${(m.get('cost_usd') or 0):g}")
+        _append_state(audit_path, {
+            "ts_utc": now_utc(), "workspace": str(wsp),
+            "task_id": r.get("task_id"), "model_run": r.get("model"),
+            "status_run": r.get("status"), "agent_audit": agent,
+            "model_audit": model, "verdict": verdict,
+            "audit_dir": res.get("audit_dir"),
+            "audit_log": res.get("audit_log"),
+            "tokens": m.get("usage"), "cost_usd": m.get("cost_usd"),
+            "hmb_sec": res.get("hmb_sec"), "timed_out": res.get("timed_out"),
+        })
+    print()
+    print("=" * 70)
+    done_rows = [r for r in _read_jsonl(audit_path) if r.get("verdict")]
+    counts = {v: sum(1 for r in done_rows if r.get("verdict") == v)
+              for v in ("справедливо", "несправедливо", "unknown")}
+    print(f"итог прохода: справедливо {counts['справедливо']}, "
+          f"несправедливо {counts['несправедливо']}, unknown {counts['unknown']}"
+          + (f", ошибок аудита {n_err}" if n_err else ""))
+    unfair = [r for r in done_rows if r.get("verdict") == "несправедливо"]
+    for r in unfair:
+        adir = r.get("audit_dir") or ""
+        print(f"  НЕСПРАВЕДЛИВО: {r.get('task_id')} × {r.get('model_run')} "
+              f"→ {Path(adir) / 'audit.md' if adir else '(audit.md не найден)'}")
+    if unfair:
+        print("  по итогам: доработай verifier и перезапусти "
+              "`python -m hmb_runner verify <task-id> --workspace <dir>` — "
+              "исправленная оценка допишется в журнал отдельной строкой")
+    summary = write_batch_summary(bdir)  # пересборка: + лист «Аудит»
+    if summary:
+        print(f"сводка (с аудитом): {summary}")
+    return 1 if n_err else 0
 
 
 CHECK_RE = re.compile(r"^(ok|FAIL)\s+(\S+)(?:\s+\((.*)\))?\s*$", re.M)
@@ -760,7 +1583,15 @@ JOURNAL_COLS = ["ts_utc", "mode", "task_id", "category", "scoring", "score",
                 "python", "notes", "host", "workspace", "verifier_suspect",
                 "num_turns", "agent_sec", "api_sec", "ttft_ms", "inference_geo",
                 "speed", "cost_usd",
-                "terminal_reason", "session_id"]
+                "terminal_reason", "session_id",
+                # batch mode (docs/batch-mode-design.md §5): харнес прогона,
+                # заявленная модель и итоговые токены сессии. tokens_* и
+                # model_requested заполняются с шага 1 (метрики из opencode
+                # session export); шапку существующего журнала оператор
+                # дописывает вручную — позиция колонок не важна, значения
+                # раскладываются по заголовкам
+                "agent", "model_requested", "tokens_in", "tokens_out",
+                "tokens_reasoning", "tokens_cache_read", "tokens_cache_write"]
 
 # Ручные колонки журнала — заполняет оператор, код в них не пишет; список нужен
 # только чтобы создать их в шапке нового журнала (_new_journal_book).
@@ -783,11 +1614,25 @@ def _new_journal_book():
               "H": 12, "I": 15, "J": 12, "K": 12, "L": 18, "M": 10, "N": 9,
               "O": 8, "P": 20, "Q": 8, "R": 30, "S": 60, "T": 9, "U": 9,
               "V": 9, "W": 8, "X": 10, "Y": 16, "Z": 38,
-              "AA": 10, "AB": 16, "AC": 38}
+              "AA": 10, "AB": 18, "AC": 12, "AD": 12, "AE": 12, "AF": 12,
+              "AG": 12, "AH": 10, "AI": 16, "AJ": 38, "AK": 14}
     for col, w in widths.items():
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "A2"
     return wb
+
+
+def _usage_val(usage, *keys):
+    """Первое ненулевое (not None) значение по списку ключей: имена полей
+    usage у агентов различаются (claude — input_tokens/cache_read_input_tokens,
+    opencode — input/cache.read); выравнивание делается на шаге 1 batch mode
+    (docs/batch-mode-design.md), helper — страховка на переходный период.
+    """
+    for k in keys:
+        v = usage.get(k)
+        if v is not None:
+            return v
+    return None
 
 
 def append_journal(rec):
@@ -811,6 +1656,10 @@ def append_journal(rec):
     RESULTS_DIR.mkdir(exist_ok=True)
     versions = rec.get("versions") or {}
     m = rec.get("metrics") or {}
+    usage = m.get("usage") or {}
+    # версия CLI фактического агента (для opencode/zcode прогонов в колонке
+    # cli раньше всегда была версия claude)
+    cli_key = {"zcode": "zcode_cli", "opencode": "opencode_cli"}.get(rec.get("agent"))
     vals = {
         "ts_utc": rec.get("ts_utc"),
         "mode": rec.get("mode"),
@@ -823,7 +1672,7 @@ def append_journal(rec):
         "model": rec.get("model") or versions.get("model"),
         "extension": versions.get("extension"),
         "vscode": versions.get("vscode"),
-        "cli": versions.get("cli"),
+        "cli": (versions.get(cli_key) if cli_key else None) or versions.get("cli"),
         "python": versions.get("python"),
         "notes": rec.get("notes"),
         "host": rec.get("host") or host_name(),
@@ -838,6 +1687,15 @@ def append_journal(rec):
         "cost_usd": m.get("cost_usd"),
         "terminal_reason": m.get("terminal_reason"),
         "session_id": m.get("session_id"),
+        # batch mode (docs/batch-mode-design.md §5): tokens_* и model_requested
+        # заполняются с шага 1 — выравнивание имён usage на общий вид
+        "agent": rec.get("agent"),
+        "model_requested": rec.get("model_requested"),
+        "tokens_in": _usage_val(usage, "input_tokens"),
+        "tokens_out": _usage_val(usage, "output_tokens"),
+        "tokens_reasoning": _usage_val(usage, "reasoning", "reasoning_tokens"),
+        "tokens_cache_read": _usage_val(usage, "cache_read_input_tokens", "cache_read"),
+        "tokens_cache_write": _usage_val(usage, "cache_creation_input_tokens", "cache_write"),
     }
     history_lost = False
     if JOURNAL.exists():
@@ -882,7 +1740,7 @@ def append_journal(rec):
 
 
 def verify_task(task_id, workspace=None, notes=None, model=None, record=True,
-                metrics=None):
+                metrics=None, model_requested=None, quiet=False):
     task_dir, cfg = find_task(task_id)
     if workspace:
         ws = Path(workspace).resolve()
@@ -907,13 +1765,27 @@ def verify_task(task_id, workspace=None, notes=None, model=None, record=True,
         mode = meta.get("mode") or "manual"
         meta_model = meta.get("model")
         host = meta.get("host")
+    # у CLI-прогона точное время агента берём из лога сессии (артефакт workspace)
+    metrics = dict(metrics or _parse_session(ws / CLI_SESSION_FILE)) or None
+    if metrics and not metrics.get("model"):
+        # opencode: обогащение из сохранённого session export (артефакт
+        # .hmb-export.json) — работает и при verify отдельно от прогона
+        export_path = ws / CLI_EXPORT_FILE
+        if export_path.exists():
+            try:
+                export = json.loads(export_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                export = None
+            if export:
+                metrics = _enrich_metrics_opencode(metrics, export)
     if model:
         versions = dict(versions or snapshot_versions())
         versions["model"] = model
     else:
-        model = meta_model  # модель из метаданных прогона (run_cli --model)
-    # у CLI-прогона точное время агента берём из лога сессии (артефакт workspace)
-    metrics = dict(metrics or _parse_session(ws / CLI_SESSION_FILE)) or None
+        # факт (opencode: session export; zcode: лог сессии) или заявленная
+        model = (metrics or {}).get("model") or meta_model
+    if model_requested is None:  # заявленная при запуске (--model/конфиг opencode)
+        model_requested = meta.get("model")
     # hmb_sec — длительность прогона: у cli — собственный замер runner'а
     # (time.monotonic до/после subprocess.run, пишется в метаданные workspace
     # при run_cli); fallback — время агента из лога (старые cli-воркспейсы),
@@ -936,6 +1808,7 @@ def verify_task(task_id, workspace=None, notes=None, model=None, record=True,
         "passed": passed,
         "hmb_sec": hmb_sec,
         "model": model or (versions or {}).get("model"),
+        "model_requested": model_requested,  # заявленная при запуске (§5 доки batch mode)
         "versions": versions,
         "host": host or host_name(),
         "notes": notes,
@@ -946,16 +1819,17 @@ def verify_task(task_id, workspace=None, notes=None, model=None, record=True,
     }
     if metrics:
         rec["metrics"] = metrics
-    print(("PASS " if passed else "FAIL ") + f"{task_id}  score={rec['score']}  [{rec['scoring']}]"
-          + (f"  [{mode}]" if mode != "manual" else ""))
-    if hmb_sec is not None:
-        print(f"время: {int(hmb_sec) // 60} мин {int(hmb_sec) % 60} с")
-    if suspect:
-        print("внимание: verifier не смог отработать корректно — записан score=0")
-    print()
-    print(tail)
+    if not quiet:
+        print(("PASS " if passed else "FAIL ") + f"{task_id}  score={rec['score']}  [{rec['scoring']}]"
+              + (f"  [{mode}]" if mode != "manual" else ""))
+        if hmb_sec is not None:
+            print(f"время: {int(hmb_sec) // 60} мин {int(hmb_sec) % 60} с")
+        if suspect:
+            print("внимание: verifier не смог отработать корректно — записан score=0")
+        print()
+        print(tail)
     report = write_excel_report(rec, checks, details)
-    if report:
+    if report and not quiet:
         print()
         if details:
             print(f"детальные кейсы: {len(details)} (лист «Кейсы» в отчёте)")
@@ -963,11 +1837,11 @@ def verify_task(task_id, workspace=None, notes=None, model=None, record=True,
     # трасса решения из лога CLI-сессии — вне времени прогона, ошибка не фатальна
     from hmb_runner import trace as trace_mod
     trace_dir = trace_mod.write_trace_reports(ws, rec)
-    if trace_dir:
+    if trace_dir and not quiet:
         print(f"трасса решения: {trace_dir / 'trace.html'} (+ trace.md)")
     if record:
         journal = append_journal(rec)
-        if journal:
+        if journal and not quiet:
             print()
             print(f"записано: {journal}")
     return rec
@@ -1136,7 +2010,7 @@ def _final_agent_text(path):
 
 
 def audit_task(task_dir, cfg, ws, agent="claude", model=None, rec=None,
-               timeout_min=None):
+               timeout_min=None, checkpoint=True):
     """Этап audit: та же тестируемая LLM перепроверяет вердикт verifier'а.
 
     Проводится ПОСЛЕ выставления оценки, поэтому модели отдаются все скрытые
@@ -1157,6 +2031,12 @@ def audit_task(task_dir, cfg, ws, agent="claude", model=None, rec=None,
     изменения verifier'а только ПРЕДЛАГАЕТ в вердикте, применяет их оператор.
     Файл audit.md создаёт runner из финального сообщения агента; если агент
     каким-то образом создал audit.md сам — его файл приоритетен.
+
+    checkpoint=False (audit_batch, §8) — без паузы фиксации расхода: в
+    проходе аудита она одна на серию и делается вызывающим кодом (и только
+    для не-opencode аудитора). Возвращает
+    {metrics, timed_out, hmb_sec, audit_dir, audit_log} — расход аудитора
+    для audit.jsonl.
     """
     rec = rec or {}
     limit = timeout_min or AUDIT_TIMEOUT_MIN
@@ -1173,11 +2053,11 @@ def audit_task(task_dir, cfg, ws, agent="claude", model=None, rec=None,
           f"режим «только чтение» (правки только предлагаются)")
     print(f"  материалы: {audit_dir} (task.yaml с рубрикой, код verifier'а, "
           f"вывод проверки, трасса решения); повторный запуск не затирает прежний")
-    print(f"  перед стартом — пауза фиксации расхода; лог сессии аудита: "
-          f"{ws / log_name}")
+    print(f"  лог сессии аудита: {ws / log_name}")
     print("=" * 70)
     print()
-    usage_checkpoint()
+    if checkpoint:
+        usage_checkpoint()
     prompt_path = _prepare_audit(ws, audit_dir, task_dir, rec)
     print(f"промпт аудита: {prompt_path}")
     extra_env = None
@@ -1214,6 +2094,8 @@ def audit_task(task_dir, cfg, ws, agent="claude", model=None, rec=None,
     print("по итогам аудита: доработай verifier (если нужно) и перезапусти "
           f"`python -m hmb_runner verify {cfg.get('id')} --workspace \"{ws}\"` — "
           "исправленная оценка допишется в журнал отдельной строкой")
+    return {"metrics": metrics, "timed_out": timed_out, "hmb_sec": hmb_sec,
+            "audit_dir": str(audit_dir), "audit_log": str(ws / log_name)}
 
 
 def sanity_task(task_id):

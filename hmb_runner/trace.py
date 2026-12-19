@@ -191,12 +191,14 @@ def _extract_opencode(events):
             part = e.get("part") or {}
             tok = part.get("tokens") or {}
             cache = tok.get("cache") or {}
-            result["usage"] = {
-                "input_tokens": tok.get("input"),
-                "output_tokens": tok.get("output"),
-                "cache_read_input_tokens": cache.get("read"),
-                "cache_creation_input_tokens": cache.get("write"),
-            }
+            s = result.setdefault("tok_sum", {})
+            for k, v in (("input", tok.get("input")),
+                         ("output", tok.get("output")),
+                         ("reasoning", tok.get("reasoning")),
+                         ("cache_read", cache.get("read")),
+                         ("cache_write", cache.get("write"))):
+                if v:
+                    s[k] = s.get(k, 0) + v
             if part.get("cost") is not None:
                 cost += part["cost"]
             result["num_turns"] = result.get("num_turns", 0) + 1
@@ -205,6 +207,14 @@ def _extract_opencode(events):
             errors.append(err.get("data", {}).get("message") or err.get("name") or str(err))
     if t_first and t_last and t_last >= t_first:
         result["duration_ms"] = t_last - t_first
+    s = result.pop("tok_sum", {}) or {}
+    result["usage"] = {  # сумма шагов; точный итог — из session export
+        "input_tokens": s.get("input"),
+        "output_tokens": s.get("output"),
+        "reasoning_tokens": s.get("reasoning"),
+        "cache_read_input_tokens": s.get("cache_read"),
+        "cache_creation_input_tokens": s.get("cache_write"),
+    }
     result["total_cost_usd"] = round(cost, 4) if cost else None
     result["is_error"] = bool(errors)
     result["terminal_reason"] = errors[-1] if errors else None

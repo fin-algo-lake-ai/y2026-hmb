@@ -1,137 +1,239 @@
-# y2026-hmb
-HMB — Harness–Model Benchmark
+# y2026-hmb — HMB: Harness–Model Benchmark
 
-Бенчмарк связок «harness + модель» на практических задачах:
-программирование, работа в терминале, Excel.
-Дизайн и план: [docs/bench-001-proposal.md](docs/bench-001-proposal.md).
+Бенчмарк связок «harness + модель» на практических задачах: программирование,
+терминал, Excel. Дизайн: [docs/bench-001-proposal.md](docs/bench-001-proposal.md),
+batch mode: [docs/batch-mode-design.md](docs/batch-mode-design.md).
 
+## TL;DR
 
-## 1 - Быстрый старт
-
-### 1.1 - Общее
-
-Требования: Python 3.9+ (PyYAML; для excel-задачи — openpyxl)  
-Для запусков "run_manual": установленный VSCode extension "Claude Code"  
-Для запусков "run_cli": установленный Claude Code CLI (`claude`).  
-Команды запускаются из корня репозитория.  
+Бенчмарк «harness + модель»: задача = промпт + стартовое окружение + verifier; каждый прогон = чистый workspace + строка в `results/journal.xlsx`.
 
 ```
-python -m hmb_runner list                  # список задач
-python -m hmb_runner sanity --all          # verifier'ы обязаны проходить эталонные решения
+python -m hmb_runner sanity --all                                               # verifier'ы целы — перед серией
+python -m hmb_runner run_cli <task> --agent opencode --model opencode/<model>            # один прогон, всё само: агент → verify → журнал → audit
+python -m hmb_runner run_batch --suite core --models opencode/<m1> opencode/<m2> --repeat 3 # матрица задачи × модели (opencode) → results/batch-*/
+python -m hmb_runner audit_batch results/batch-<ts> --agent opencode            # аудит вердиктов готовой серии, аудитор — любой
+python -m hmb_runner run_manual <task>   →   python -m hmb_runner verify <task> # руками из панели VSCode
 ```
 
-### 1.2 - Вариант 1: run_manual — ручной прогон через панель VSCode (бывш. `start`)
+Агент всегда работает без подтверждений (shell, запись файлов) — гоняйте в изоляции.
+
+## 1. Требования
+
+- Python 3.9+, PyYAML, openpyxl (журнал и отчёты).
+- CLI агента, которого гоняете: `claude`, `zcode` или `opencode` в PATH.
+- Для `run_manual` — VSCode с расширением Claude Code.
+- Все команды — из корня репозитория.
 
 ```
-python -m hmb_runner run_manual <task-id>  # развернёт ../y2026-hmb-workspaces/<таймстемп>-<task-id>,
-                                           # снимет версии, напечатает промпт для панели
-# Открыть workspace в VSCode (скопировать и запустить строчку "code ...")
-# Зафиксировать токены перед стартом, подготовить таймер
-# Вставить промпт в панель Claude Code, запустить (вместе с таймером), дождаться завершения
-
-python -m hmb_runner verify <task-id>      # проверит свежайший workspace задачи и допишет
-                                           # результат строкой в results/journal.xlsx
-# Записать в итоговую таблицу время по таймеру, потраченные токены.
-# Опционально: оценить ход решения.
+python -m hmb_runner list           # задачи
+python -m hmb_runner snapshot       # версии расширения / VSCode / CLI / python
+python -m hmb_runner sanity --all   # verifier'ы проходят эталонные решения (exit 0/2)
 ```
 
-### 1.3 - Вариант 2: run_cli — автоматический headless-прогон
+## 2. Шпаргалка
+
+| Команда | Что делает | Токены / стоимость |
+|---|---|---|
+| `run_manual <task>` | чистый workspace + промпт для панели VSCode; агент гоняется руками, затем `verify` | вручную (`/cost`, таймер) |
+| `run_cli <task>` | headless-агент → verifier → журнал → audit | claude/zcode — вручную (пауза-чекпоинт); opencode — автоматически |
+| `run_batch …` | матрица «задачи × модели × repeat» на opencode, одной серией | автоматически |
+| `audit_batch <dir>` | отдельный проход аудита по готовому батчу (харнес/модель аудитора — любые) | opencode — автоматически; claude/zcode — один чекпоинт на проход |
+| `verify <task>` | verifier по workspace → журнал + отчёт + трасса | — |
+
+## 3. Как устроен прогон (любой режим)
+
+1. **Workspace** — чистая копия `tasks/<category>/<task>/env/` в
+   `../y2026-hmb-workspaces/<ГГГГММДДТЧЧММСС>-<task-id>` (локальное время, до
+   секунды; повторные прогоны не затирают друг друга).
+2. **Агент** получает промпт из `task.yaml`, работает до завершения или до
+   лимита `time_limit_min` задачи (`--timeout-min` перекрывает).
+3. **Verifier** (`verify/` задачи) смотрит только конечное состояние workspace,
+   печатает `SCORE: <0..1>`; score = 1.0 → PASS.
+4. **Запись**: строка в общий журнал + индивидуальный отчёт + трасса решения.
+
+Агент всегда запускается **без подтверждений** (`--dangerously-skip-permissions`
+/ режим yolo / `--auto`): shell и запись файлов свободны, ограничение — только
+таймаут. Рекомендуется изоляция (контейнер/VM).
+
+## 4. Команды
+
+### 4.1 run_manual — прогон руками из панели VSCode
 
 ```
-# Зафиксировать токены перед стартом, подготовить таймер
-# Запустить (вместе с таймером), дождаться завершения
-
-python -m hmb_runner run_cli <task-id> [--agent claude|zcode|opencode] [--model <model>] [--timeout-min N]
-                                        [--skip-audit]
+python -m hmb_runner run_manual <task-id> [--force]
 ```
 
-Разворачивает чистый workspace и запускает в нём headless-агента с промптом
-задачи. По завершении (или по таймауту `time_limit_min` задачи, или
-`--timeout-min`) сам запускает verifier и пишет результат в журнал
-(`mode: "cli"`, агент — в поле `agent` метаданных workspace).
+Разворачивает workspace, снимает версии, печатает промпт (он же в
+`<workspace>/_prompt.txt`) и строку `code "<workspace>"`. Дальше вручную:
+открыть workspace, зафиксировать токены, запустить промпт в панели вместе с
+таймером, дождаться конца, затем:
 
-**Этап audit** (по умолчанию после verify; `--skip-audit` — пропустить):
-та же LLM в новом headless-сеансе перепроверяет вердикт verifier'а в режиме
-«только чтение»: у модели отбираются все инструменты записи и shell — править
-код она не может, изменения verifier'а только ПРЕДЛАГАЕТ (вносит их оператор).
-Средства: claude — `--tools Read,Grep,Glob` + `--permission-mode dontAsk` +
-`--permission-prompts none` (без `--dangerously-skip-permissions`, MCP не
-загружаются); zcode — `--disallowed-tools` снимает Bash/Write/Edit/Agent/...;
-opencode — без `--auto` плюс deny-правила edit/shell/subagent в конфиге аудита.
-Поскольку оценка уже выставлена, аудиту отдаются все скрытые материалы задачи:
-в `<workspace>/<таймстемп>_audit/` копируются `task.yaml` (с полной рубрикой
-в поле idea), код `verify/`, вывод `verify_output.txt` (score, зачтённые/
-проваленные проверки, хвост вывода) и трасса решения `trace.md` (если
-строилась). Вердикт аудитор выводит финальным сообщением — runner сохраняет
-его в `<workspace>/<таймстемп>_audit/audit.md`: «справедливо / несправедливо»,
-при «несправедливо» — причины и что подправить в коде проверки. Промпт аудита
-обезличен — модель не сообщается, что работу выполняла она сама. Перед
-запуском аудита — пауза фиксации расхода (как при старте прогона); лог
-сессии аудита — `<workspace>/.hmb-audit-<таймстемп>.jsonl`. Каталог аудита и
-лог получают таймстемп-префикс: повторный audit (как и повторный verify)
-не затирает прежние артефакты. Сам этап оценку не меняет: по итогам аудита
-оператор дорабатывает verifier (если нужно) и перезапускает
-`verify --workspace <dir>` вручную — исправленная оценка дописывается в
-журнал отдельной новой строкой (журнал только дописывается, старые записи
-не перезаписываются).
+```
+python -m hmb_runner verify <task-id> [--notes "…"] [--model <модель в панели>] [--no-record]
+```
 
-- `--agent claude` (по умолчанию): `claude -p --output-format stream-json
-  --verbose --dangerously-skip-permissions`, автообновление отключено.
-- `--agent zcode`: `zcode -p "<промпт>" --output-format stream-json --verbose`
-  (Z.ai GLM; права не запрашиваются — для `-p` действует режим yolo).
-  Флага `--model` у headless zcode нет: модель и effort задаются в самом
-  ZCode (`/model`, `/effort`) и вместе с версией zcode фиксируются в
-  метаданных прогона; фактическая модель каждого прогона берётся из лога
-  сессии (`turn.started → modelSelection`).
-- `--agent opencode`: `opencode run --format json --auto --thinking`,
-  промпт подаётся через stdin. Права (shell, запись файлов) авто-подтверждаются
-  флагом `--auto` — без него headless-режим вообще отклоняет любые разрешения.
-  `--model` поддерживается в формате `provider/model`; без него берётся модель
-  из глобального конфига opencode (фактическая модель фиксируется в метаданных
-  прогона; opencode её в JSON-события не пишет).
+`verify` без `--workspace` берёт самый свежий workspace задачи. Время по
+таймеру и токены оператор вносит в ручные колонки журнала сам.
 
-> **WARNING**: с `--dangerously-skip-permissions` подтверждения не запрашиваются —
-> shell-команды и запись файлов выполняются свободно. Runner печатает это
-> предупреждение при каждом запуске; рекомендуется изоляция (контейнер/VM).
+### 4.2 run_cli — один headless-прогон
 
-Метрики из финального события stream-json (`<workspace>/.hmb-session.jsonl` —
-полный лог сессии, артефакт прогона) попадают в запись журнала (`metrics`) и
-в excel-отчёт: шаги агента (`num_turns`), время (`duration_ms`), токены
-(`usage`), стоимость (`total_cost_usd`), `terminal_reason`, `session_id`.
+```
+python -m hmb_runner run_cli <task-id> [--agent claude|zcode|opencode] [--model <model>]
+                             [--timeout-min N] [--notes "…"] [--skip-audit] [--no-record] [--force]
+```
 
-## 2 - Подробности
+Делает всё сам: workspace → агент → verifier → журнал → отчёт/трасса →
+audit (по умолчанию вкл; `--skip-audit` — выключить). Перед стартом — пауза
+«запишите токены» (Enter); в неинтерактивном stdin пауза пропускается.
 
-Каждый прогон создаёт отдельный воркспейс `../y2026-hmb-workspaces/<ГГГГММДДТЧЧММСС>-<task-id>`
-(локальное время, точность до секунды), так что повторные прогоны не затирают друг друга.
-`verify` без `--workspace` берёт самый свежий воркспейс задачи (режим прогона —
-`manual` или `cli` — определяется по метаданным workspace).
-Полезные флаги: `verify --workspace <dir>`,
-`verify --notes "..." --model <model>` (метаданные прогона), `verify --no-record`
-(проверить без записи). Снимок версий расширения/VSCode/CLI делается автоматически
-при `run_manual`/`run_cli` и попадает в запись журнала. Журнал — общий excel-файл
-`results/journal.xlsx` (лист «Журнал», одна строка на прогон; нужен openpyxl).
-Если журнал заблокирован на запись (открыт в Excel), любая команда отказывает
-на старте; если блокировка возникла прямо во время прогона, результат
-записывается во временный `journal-DRAFT-<ГГГГММДДТЧЧММСС>.xlsx` — потом его
-строку надо перенести в основной журнал.
-Кроме журнала, `verify` формирует индивидуальный excel-отчёт прогона
-`results/report-<ГГГГММДДТЧЧММСС>-<task-id>.xlsx`: лист «Статистика» (score, время,
-модель, версии, метрики CLI-прогона и т.п.) и лист «Ошибки» со списком проваленных
-проверок. Для CLI-прогонов из лога сессии `.hmb-session.jsonl` дополнительно
-строится трасса решения — все действия агента (команды и их вывод, текстовые
-сообщения, thinking-блоки в html) — в `<workspace>/<таймстемп>_verifier_reports/`
-(новый каталог на каждый verify — повторный прогон не затирает прежнюю трассу):
-`trace.md` (выводы длиннее 50 строк уносятся в `attachments/`) и `trace.html`
-(без обрезки, шаги сворачиваются); генерация — на этапе verify, вне времени
-прогона бенчмарка.
+| `--agent` | `--model` | Откуда токены/стоимость и факт-модель |
+|---|---|---|
+| `claude` (по умолч.) | имя модели claude | финальное событие `claude -p` (`usage`, `total_cost_usd`) |
+| `zcode` | **не поддерживается** — модель/effort задаются в ZCode (`/model`, `/effort`) | лог сессии (`turn.started → modelSelection`) |
+| `opencode` | `provider/model`; без флага — модель из конфига opencode | `opencode session export` → `<workspace>/.hmb-export.json` (итог сессии, cost, ttft, длительность); сессия сохраняется архивной с заголовком `hmb <task-id>` |
 
-## 3 - Структура
+### 4.3 run_batch — серия «задачи × модели»
 
-- `tasks/<category>/<task-id>/` — `task.yaml` (промпт, настройки), `env/` (стартовый
-  workspace), `verify/` (автопроверка, печатает `SCORE: <доля>`; может дописывать
-  детальные кейсы одной jsonl-строкой в файл из `$HMB_DETAILS` — попадают в лист
-  «Кейсы» excel-отчёта), `solution/` (эталон для `sanity`), `tools/` (генераторы
-  данных с фиксированным сидом)
-- `hmb_runner/` — CLI прогона: `list / run_manual / run_cli / verify / sanity / snapshot`
-- `suites/core.yaml` — набор задач v0 (по одной на категорию)
-- `results/` (в репе), `../y2026-hmb-workspaces/` (рядом с репой) — журнал прогонов и рабочие папки (в git не входят)
+```
+python -m hmb_runner run_batch --tasks <id…> | --suite <имя из suites/>   # одно из
+                               --models <provider/model…>
+                               [--repeat N] [--timeout-min N] [--notes "…"]
+                               [--audit] [--max-cost-usd X] [--no-record] [--dry-run]
+python -m hmb_runner run_batch --spec <файл.yaml | имя из suites/>        # то же в yaml
+python -m hmb_runner run_batch --resume results/batch-<таймстемп>          # докрутить серию
+```
+
+Только `--agent opencode`: расход учитывается сам, без чекпоинтов. Ячейка =
+полный `run_cli` в тихом режиме (без шапки и пауз); серия печатает по строке
+на ячейку: `[i/n] task × model → PASS score=… | время | токены | $ | FAIL-проверки`.
+Порядок — round-robin по моделям внутри каждой (repeat, задача), чтобы дрейф
+условий машины бил по всем моделям одинаково. Ошибка одной ячейки серию не
+останавливает. Audit по умолчанию выключен (см. 4.4).
+
+Spec-файл (CLI-флаги приоритетнее полей) — готовый пример с комментариями:
+[suites/batch-example.yaml](suites/batch-example.yaml); предпросмотр матрицы
+без запуска — `python -m hmb_runner run_batch --spec batch-example --dry-run`.
+
+```yaml
+tasks: [xls-002-sentiment, code-002-chart-draw-tools-v2]   # или suite: core
+models: [opencode/glm-5, opencode/deepseek-v4.1-flash-free]
+repeat: 3
+timeout_min: 20          # иначе time_limit_min каждой задачи
+max_cost_usd: 5.0        # мягкий стоп по накопленной стоимости
+audit: false
+```
+
+Каталог серии `results/batch-<таймстемп>/`:
+
+| файл | содержимое |
+|---|---|
+| `batch.yaml` | нормализованная спецификация + порядок ячеек (по нему работает `--resume`) |
+| `state.jsonl` | строка на завершённую ячейку: статус `ok / timed_out / error`, score, checks, verifier_tail, токены, cost, факт-модель |
+| `summary.jsonl` | агрегаты task × model: медианы score/времени/шагов, pass@1, суммы токенов и стоимости |
+| `summary.xlsx` | листы «Матрица» (блоки метрик: строки-задачи × колонки-модели), «Прогоны» (long-format), «Ошибки», «Аудит» |
+| `audit.jsonl` | появляется после `audit_batch` |
+
+`--resume` перечитывает `batch.yaml` + `state.jsonl` и выполняет только
+недостающие ячейки — безопасно после краха, Ctrl+C или бюджетного стопа.
+`--max-cost-usd`: у моделей с `cost = 0` (free) не срабатывает.
+
+Коды выхода: `0` — все ячейки завершились (FAIL по score — тоже измерение),
+`1` — есть ошибки ячеек, `2` — стоп по бюджету, `130` — прервано оператором.
+
+### 4.4 audit_batch — аудит готовой серии
+
+```
+python -m hmb_runner audit_batch results/batch-<таймстемп> --agent opencode|claude|zcode [--model <model>]
+                               [--only-fail] [--limit N] [--include-broken] [--fresh] [--timeout-min N]
+```
+
+Харнес и модель аудитора выбираете вы — они могут отличаться от измеряемых
+(промпт аудита обезличен). По умолчанию берутся ячейки со статусом `ok`;
+`--only-fail` — только FAIL, `--include-broken` — добавить timed_out/error,
+`--limit N` — не более N аудитов. Ячейки, где аудит уже был (в workspace есть
+`<таймстемп>_audit/`), пропускаются; `--fresh` — повторить.
+
+Расход аудитора пишется **отдельно** от измеряемых ячеек — в `audit.jsonl` и
+лист «Аудит» сводки. Для claude/zcode-аудитора — один чекпоинт расхода на весь
+проход.
+
+### 4.5 verify — проверка и запись
+
+```
+python -m hmb_runner verify <task-id> [--workspace <dir>] [--notes "…"] [--model <model>] [--no-record]
+```
+
+Запускает verifier, пишет строку в журнал, формирует отчёт и трассу.
+Режим прогона (`manual`/`cli`), агент, модель и версии берутся из
+`<workspace>/.hmb-run.json`. Повторный `verify` (например, после правки
+verifier'а по итогам аудита) дописывает **новую** строку — старые не трогаются.
+
+## 5. Audit (что делает)
+
+Аудитор — LLM в headless-сеансе, режим «только чтение»: инструменты записи и
+shell отобраны, править код он не может, только предлагает правки. Ему
+отдаются все скрытые материалы задачи (это допустимо — оценка уже выставлена):
+`task.yaml` с полной рубрикой, код `verify/`, вывод проверки, трасса решения.
+Вердикт — «справедливо / несправедливо» с обоснованием — сохраняется в
+`<workspace>/<таймстемп>_audit/audit.md`. Оценку аудит не меняет: при
+«несправедливо» дорабатываете verifier и перезапускаете `verify --workspace`.
+Повторные аудиты (как и verify) не затирают прежние — у каждого свой таймстемп.
+
+## 6. Артефакты
+
+В workspace прогона:
+
+| файл | что внутри |
+|---|---|
+| `.hmb-run.json` | метаданные: задача, агент, модель, версии, время старта, `hmb_sec` |
+| `_prompt.txt` | промпт, отданный агенту |
+| `.hmb-session.jsonl` | полный лог сессии агента (stream-json) |
+| `.hmb-export.json` | opencode: факт-модель, итоговые токены, cost, ttft, тайминги, разбивка по моделям |
+| `<таймстемп>_verifier_reports/` | трасса решения `trace.md` / `trace.html` (строится на verify, вне времени прогона) |
+| `<таймстемп>_audit/` | материалы аудита и `audit.md`; лог сессии аудитора — `.hmb-audit-<таймстемп>.jsonl` рядом |
+
+В `results/`:
+
+| файл | что внутри |
+|---|---|
+| `journal.xlsx` | общий журнал, лист «Журнал», одна строка на прогон |
+| `report-<таймстемп>-<task-id>.xlsx` | отчёт прогона: «Статистика», «Ошибки» (проваленные проверки), «Кейсы» (детали из `$HMB_DETAILS`) |
+| `journal-DRAFT-<таймстемп>.xlsx` | результат, если журнал был заблокирован во время прогона — строку перенести в журнал вручную |
+| `batch-<таймстемп>/` | файлы серии, см. 4.3 |
+
+Колонки журнала, которые пишет код: `ts_utc, mode, task_id, category, scoring,
+score, passed, hmb_sec, model` (факт), `model_requested, agent, extension,
+vscode, cli, python, notes, host, workspace, verifier_suspect, num_turns,
+agent_sec, api_sec, ttft_ms, inference_geo, speed, cost_usd, terminal_reason,
+session_id, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read,
+tokens_cache_write`. Значения раскладываются **по заголовкам**, поэтому
+колонки можно переставлять и добавлять свои — ручные колонки оператора код не
+трогает.
+
+## 7. Подводные камни
+
+- **Журнал открыт в Excel** → откажут только команды, которые пишут в журнал
+  (`verify`, `run_cli`, `run_batch` без `--no-record`). `list`, `snapshot`,
+  `sanity`, `run_manual`, `audit_batch`, `--dry-run` и `--no-record` работают.
+  Заблокирован прямо во время прогона → результат уйдёт в `journal-DRAFT-*.xlsx`.
+- **Журнал только дописывается.** Исправить оценку = новый `verify`, новая строка.
+- **Два старта в одну секунду** дают одинаковые имена workspace — runner
+  откажет; повторите команду (или `--force`, если старый не нужен).
+- **Чекпоинт расхода** (`run_manual`, `run_cli`, audit) — только если stdin
+  интерактивен; в скриптах пропускается.
+- **`run_batch`** — только opencode; free-модели имеют `cost = 0`, лимит
+  `--max-cost-usd` на них не действует.
+- **opencode-сессии прогонов** архивируются (`--archived`) — в списке сессий
+  opencode их нет, но `opencode session export <id>` работает.
+
+## 8. Структура
+
+- `tasks/<category>/<task-id>/` — `task.yaml` (промпт, настройки), `env/`
+  (стартовый workspace), `verify/` (печатает `SCORE: <доля>`; детальные кейсы
+  — jsonl-строками в `$HMB_DETAILS`), `solution/` (эталон для `sanity`),
+  `tools/` (генераторы данных с фиксированным сидом)
+- `hmb_runner/` — CLI: `list / run_manual / run_cli / run_batch / audit_batch / verify / sanity / snapshot`
+- `suites/` — наборы задач (`core.yaml`) и spec-файлы серий (пример — `batch-example.yaml`)
+- `results/` (в репе), `../y2026-hmb-workspaces/` (рядом с репой) — журнал и
+  рабочие папки (в git не входят)
