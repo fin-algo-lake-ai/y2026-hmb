@@ -111,6 +111,19 @@ python -m hmb_runner run_batch --resume results/batch-<таймстемп>      
 условий машины бил по всем моделям одинаково. Ошибка одной ячейки серию не
 останавливает. Audit по умолчанию выключен (см. 4.4).
 
+**Откуда берутся задачи.** `--tasks` — явный список id (все id — `list`);
+`--suite <имя>` — файл `suites/<имя>.yaml`, список в поле `tasks` (то же
+поле работает и в spec-файле серии). Штатный набор **`core`** — это
+[suites/core.yaml](suites/core.yaml), три задачи v0, по одной на категорию:
+
+```
+code-001-json-flatten   term-001-log-report   xls-001-sales-pivot
+```
+
+Свой набор — такой же yaml в `suites/` (имя файла = имя suite) или поле
+`tasks` в spec-файле. Приоритет: `--tasks` > `--suite` > `tasks:` в spec >
+`suite:` в spec.
+
 Spec-файл (CLI-флаги приоритетнее полей) — готовый пример с комментариями:
 [suites/batch-example.yaml](suites/batch-example.yaml); предпросмотр матрицы
 без запуска — `python -m hmb_runner run_batch --spec batch-example --dry-run`.
@@ -234,6 +247,9 @@ tokens_cache_write`. Значения раскладываются **по заг
   — jsonl-строками в `$HMB_DETAILS`), `solution/` (эталон для `sanity`),
   `tools/` (генераторы данных с фиксированным сидом)
 - `hmb_runner/` — CLI: `list / run_manual / run_cli / run_batch / audit_batch / verify / sanity / snapshot`
-- `suites/` — наборы задач (`core.yaml`) и spec-файлы серий (пример — `batch-example.yaml`)
+- `suites/` — наборы задач и spec-файлы серий:
+  - `core.yaml` — набор **core**: `code-001-json-flatten`, `term-001-log-report`,
+    `xls-001-sales-pivot` (v0, по одной задаче на категорию)
+  - `batch-example.yaml` — пример spec серии; копировать под своё имя
 - `results/` (в репе), `../y2026-hmb-workspaces/` (рядом с репой) — журнал и
   рабочие папки (в git не входят)

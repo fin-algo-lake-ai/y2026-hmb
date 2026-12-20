@@ -1,0 +1,18 @@
+{
+  "gross_errors": [
+    {
+      "file": "styles.css",
+      "place": "#autoscale-btn (right: 64px) против .draw-toolbar (right: 10px, ширина ~124px)",
+      "cause": "Кнопка Auto позиционирована right: 64px при top: 6px — внутри полосы тулбара: .draw-toolbar занимает right от 10 до ~134px (4 кнопки по ~26-30px: padding 2px 8px + глиф 12px + border + gap 4px). Обе панели absolute с одинаковым z-index: 5, а в DOM #autoscale-btn стоит позже и рисуется поверх. Комментарий \"keep clear of LWC's own toolbar\" вводит в заблуждение: у Lightweight Charts нет верхней тулбар-зоны.",
+      "effect": "Кнопка Auto наполовину перекрывает клик-зоны кнопок тулбара; клики в зоне перекрытия уходят в Auto, кнопки вертикальной и горизонтальной линии частично перекрыты и не кликабельны."
+    },
+    {
+      "file": "app.js",
+      "place": "makeDrawPrimitive -> paneView.renderer().draw: const H = scope.height * scope.verticalPixelRatio",
+      "cause": "У scope в useBitmapCoordinateSpace нет поля height (есть mediaSize), поэтому H = NaN; lineTo/fillRect/strokeRect с NaN канвас молча игнорирует. Правильно: scope.mediaSize.height * scope.verticalPixelRatio. ",
+      "effect": "Вертикальные линии и прямоугольник измерения никогда не отображаются на всех пейнах; горизонтальные линии при этом работают (нативные createPriceLine), установка и правокликовное удаление исправны — не отображается только рендер примитива."
+    }
+  ],
+  "no_gross_errors": false,
+  "minor": []
+}
