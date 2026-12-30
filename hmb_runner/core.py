@@ -346,6 +346,10 @@ def _parse_session(path):
             # claude
             dur = obj.get("duration_ms")
             api = obj.get("duration_api_ms")
+            # факт-модель и разбивка по моделям — из modelUsage (словарь
+            # {имя модели: счётчики}); отвечала одна модель — ключ один,
+            # несколько (фолбэк/сабагенты) — факт-модель не выбираем
+            mu = obj.get("modelUsage") or {}
             metrics = {
                 "session_id": obj.get("session_id"),
                 "subtype": obj.get("subtype"),
@@ -361,8 +365,20 @@ def _parse_session(path):
                 "speed": (obj.get("usage") or {}).get("speed"),
                 "usage": obj.get("usage"),
                 "terminal_reason": obj.get("terminal_reason"),
+                "model": next(iter(mu)) if len(mu) == 1 else None,
                 "result_excerpt": (obj.get("result") or "").strip()[:300] or None,
             }
+            if mu:  # разбивка по моделям (форма как у opencode export)
+                metrics["tokens_by_model"] = {
+                    str(name): {
+                        "in": u2.get("inputTokens"),
+                        "out": u2.get("outputTokens"),
+                        "reasoning": u2.get("thinkingTokens"),
+                        "cache_read": u2.get("cacheReadInputTokens"),
+                        "cache_write": u2.get("cacheCreationInputTokens"),
+                        "cost": u2.get("costUSD"),
+                    } for name, u2 in mu.items()
+                }
     if not metrics and oc.get("session_id"):
         # opencode: финального result-события нет — metrics собираются из
         # накопителя (длительность — по timestamps первого/последнего события)
@@ -686,7 +702,10 @@ def run_cli_task(task_id, model=None, notes=None, timeout_min=None,
             die("у headless `zcode -p` нет флага --model: модель (и effort) задаётся "
                 f"в самом ZCode (/model, /effort); сейчас там: "
                 f"{zcode_default_model() or 'не задана'}")
-        # фактическая модель будет взята из лога сессии после прогона
+        # фактическая модель будет взята из лога сессии после прогона;
+        # до него заявленная — из конфига ZCode (метаданные/journal:
+        # model_requested), как у opencode из его конфига
+        model = zcode_default_model()
     elif agent == "opencode":
         if not model:
             model = opencode_default_model()  # фиксируем модель в метаданных прогона
@@ -749,8 +768,10 @@ def run_cli_task(task_id, model=None, notes=None, timeout_min=None,
 
 # ------------------------------------------------------------------ #
 # batch mode: серия «задачи × модели» одним запуском                  #
-# (docs/batch-mode-design.md §3–§4; харнес opencode — учёт расхода    #
-# автоматический, без usage_checkpoint)                               #
+# (docs/batch-mode-design.md §3–§4; харнес ячеек — opencode/claude/   #
+# zcode: расход каждой ячейки считается из её же лога сессии, без     #
+# usage_checkpoint; у claude cost условный — прайс Opus, у zcode      #
+# cost не отдаётся вовсе)                                             #
 # ------------------------------------------------------------------ #
 BATCH_SPEC_FILE = "batch.yaml"      # нормализованная спецификация в каталоге батча
 BATCH_STATE_FILE = "state.jsonl"    # строка на завершённую ячейку (дозапись)
@@ -833,12 +854,15 @@ def _append_state(state_path, row):
 def run_batch(spec=None, suite=None, tasks=None, models=None, repeat=None,
               timeout_min=None, notes=None, agent=None, audit=None,
               max_cost_usd=None, record=True, dry_run=False, resume=None):
-    """Серия прогонов: матрица «задачи × модели × repeat» на харнесе opencode
-    (docs/batch-mode-design.md §3–§4). Ячейка = обычный run_cli_task в тихом
-    режиме (без чекпоинта расхода и шапки прогона: токены/стоимость/факт-модель
-    берутся из session export, §5). Каждая завершённая ячейка дописывается в
-    <каталог батча>/state.jsonl, так что `--resume <каталог>` докручивает
-    недостающее (крах процесса и Ctrl+C безопасны). Ошибка одной ячейки серию
+    """Серия прогонов: матрица «задачи × модели × repeat» на выбранном харнесе
+    — opencode | claude | zcode (docs/batch-mode-design.md §3–§4). Ячейка =
+    обычный run_cli_task в тихом режиме (без чекпоинта расхода и шапки
+    прогона: токены/стоимость/факт-модель берутся из лога сессии самого
+    агента, §5). У zcode матрица вырождается в задачи × [модель из конфига
+    ZCode] × repeat (--models запрещён: у headless `zcode -p` флага --model
+    нет). Каждая завершённая ячейка дописывается в <каталог
+    батча>/state.jsonl, так что `--resume <каталог>` докручивает недостающее
+    (крах процесса и Ctrl+C безопасны). Ошибка одной ячейки серию
     не останавливает. Спецификация — флаги или --spec/--suite yaml
     (CLI-флаги приоритетнее полей файла).
 
@@ -902,22 +926,51 @@ def run_batch(spec=None, suite=None, tasks=None, models=None, repeat=None,
             max_cost_usd = data.get("max_cost_usd") or 0
         if notes is None:
             notes = data.get("notes")
-        if agent != "opencode":
-            die("batch mode v1 работает только с --agent opencode: у claude/zcode "
-                "расход виден только на дашборде провайдера — серия без оператора "
-                "не измеряется (docs/batch-mode-design.md §3)")
+        if agent not in ("claude", "zcode", "opencode"):
+            die(f"неизвестный агент батча: {agent!r} (claude|zcode|opencode)")
+        if agent == "zcode":
+            # у headless `zcode -p` флага --model нет, модель (и effort)
+            # фиксируется в конфиге ZCode — multi-model матрица в одной
+            # серии на zcode невозможна (сравнение моделей — отдельные
+            # батчи с переключением конфига между ними, README §4.3)
+            if models:
+                die("для --agent zcode --models/models: не поддерживаются: у headless "
+                    "`zcode -p` нет флага --model — модель (и effort) фиксируется "
+                    f"в конфиге ZCode (сейчас: {zcode_default_model() or 'не задана'}); "
+                    "сравнение моделей на zcode — отдельные батчи с переключением "
+                    "конфига (/model) между ними")
+            zmodel = zcode_default_model()
+            if not zmodel:
+                die(f"в конфиге ZCode не задана модель по умолчанию "
+                    f"({ZCODE_PROVIDER_CONFIG}, defaultModelSelection): задай её "
+                    "в ZCode (/model) — иначе headless-прогонам не на чем работать "
+                    "(и нечем измерять факт-модель)")
+            models = [zmodel]  # матрица = задачи × [модель из конфига] × repeat
         if not models:
-            die("укажи модели: --models <provider/model ...> (или models: в spec)")
+            die("укажи модели: --models <...> (или models: в spec; для zcode "
+                "не задаются — модель берётся из конфига ZCode)")
         if not task_ids:
             die("укажи задачи: --tasks <id ...> / --suite <имя> / --spec <файл> "
                 "(или tasks: в spec)")
         for t in task_ids:  # fail fast: несуществующий id ронял бы ячейку
             find_task(t)
-        for mdl in models:
-            if "/" not in str(mdl):
-                die(f"модель без провайдера: {mdl} (формат provider/model)")
-        if not shutil.which("opencode"):
-            die("CLI не найден: opencode (проверь `python -m hmb_runner snapshot`)")
+        if agent == "opencode":
+            for mdl in models:
+                if "/" not in str(mdl):
+                    die(f"модель без провайдера: {mdl} (формат provider/model)")
+            if not shutil.which("opencode"):
+                die("CLI не найден: opencode (проверь `python -m hmb_runner snapshot`)")
+        elif agent == "zcode":
+            # Windows: node+ZCODE_CJS напрямую (zcode.CMD ломает многострочный
+            # промпт через cmd.exe), иначе zcode из PATH — на Ubuntu сработает
+            # существующий fallback shutil.which("zcode")
+            if not ((shutil.which("node") and ZCODE_CJS.exists())
+                    or shutil.which("zcode")):
+                die("не найдены ни node+ZCODE_CJS, ни zcode в PATH "
+                    "(проверь `python -m hmb_runner snapshot`)")
+        else:  # claude
+            if not shutil.which("claude"):
+                die("CLI не найден: claude (проверь `python -m hmb_runner snapshot`)")
         cells = _batch_cells(task_ids, models, repeat)
         if dry_run:
             print(f"batch (dry-run): {len(cells)} прогонов "
@@ -925,6 +978,10 @@ def run_batch(spec=None, suite=None, tasks=None, models=None, repeat=None,
                   f"агент {agent}"
                   + (f", бюджет ${max_cost_usd:g}" if max_cost_usd else "")
                   + (f", аудит ячеек" if audit else ""))
+            if agent == "zcode":
+                print(f"  модель zcode: {models[0]} — из конфига ZCode "
+                      "(у headless `zcode -p` флага --model нет; смена моделей — "
+                      "отдельные батчи с /model между ними)")
             for c in cells:
                 print(f"  {c['seq']:3}. {c['task_id']} × {c['model']} (rep {c['repeat']})")
             return 0
@@ -955,7 +1012,13 @@ def run_batch(spec=None, suite=None, tasks=None, models=None, repeat=None,
                  else ", аудит ячеек: выключен")
               + (f", бюджет: ${max_cost_usd:g}" if max_cost_usd
                  else ", бюджет: без лимита"))
-        print("WARNING: каждая ячейка — headless-прогон opencode с --auto:")
+        if agent == "claude":
+            print("WARNING: каждая ячейка — headless-прогон claude с "
+                  "--dangerously-skip-permissions:")
+        elif agent == "zcode":
+            print("WARNING: каждая ячейка — headless-прогон zcode в режиме yolo:")
+        else:  # opencode
+            print("WARNING: каждая ячейка — headless-прогон opencode с --auto:")
         print("  разрешения (shell, запись файлов) авто-подтверждаются без")
         print("  вопросов. Рекомендуется изоляция (контейнер/VM).")
         print("=" * 70)
@@ -988,7 +1051,11 @@ def run_batch(spec=None, suite=None, tasks=None, models=None, repeat=None,
             if notes:
                 cell_notes += f" | {notes}"
             try:
-                rec = run_cli_task(cell["task_id"], model=cell["model"],
+                # zcode флаг --model не принимает: в state заявленная —
+                # cell["model"] (конфиг на момент старта серии), а run_cli_task
+                # сам ставит модель из конфига ZCode в метаданные/model_requested
+                rec = run_cli_task(cell["task_id"],
+                                   model=None if agent == "zcode" else cell["model"],
                                    notes=cell_notes, timeout_min=timeout_min,
                                    force=True, record=record, agent=agent,
                                    skip_audit=not audit, quiet=True)
@@ -1000,7 +1067,7 @@ def run_batch(spec=None, suite=None, tasks=None, models=None, repeat=None,
                 continue
             m = rec.get("metrics") or {}
             usage = m.get("usage") or {}
-            cost = m.get("cost_usd") or 0
+            cost = m.get("cost_usd")
             if isinstance(cost, (int, float)):
                 spent += cost
             timed = bool(m.get("timed_out"))
@@ -1009,11 +1076,18 @@ def run_batch(spec=None, suite=None, tasks=None, models=None, repeat=None,
                 n_timed += 1
             if errored:
                 n_err += 1
-            tok = (usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0)
+            tok_in = usage.get("input_tokens")
+            tok_out = usage.get("output_tokens")
+            # токены/стоимость у агентов опциональны (zcode cost не отдаёт,
+            # токены может не отдать) — без данных печатаем прочерк, агрегаты
+            # (§6–§7) тоже переносят отсутствие прочерком
+            tok_txt = "—" if tok_in is None and tok_out is None \
+                else f"{((tok_in or 0) + (tok_out or 0)) / 1000:.1f}k tok"
             fail_names = [name for ok, name, _ in (rec.get("checks") or []) if not ok]
             line = (f"    {'PASS' if rec.get('passed') else 'FAIL'} "
                     f"score={rec.get('score')} | {rec.get('hmb_sec')} с | "
-                    f"{tok / 1000:.1f}k tok | ${cost:g}")
+                    f"{tok_txt} | "
+                    + (f"${cost:g}" if isinstance(cost, (int, float)) else "$—"))
             if fail_names:
                 line += " | FAIL: " + ", ".join(fail_names[:3]) \
                         + ("…" if len(fail_names) > 3 else "")
@@ -1058,7 +1132,10 @@ def _median(vals):
 def _aggregate_batch(rows):
     """Группировка строк state.jsonl по (task_id, model) → агрегаты ячейки
     матрицы: медианы score/времени/шагов, pass@1, суммы токенов и стоимости,
-    счётчики статусов. Ячейки без завершённых прогонов — None-агрегаты."""
+    счётчики статусов. Ячейки без завершённых прогонов — None-агрегаты.
+    Токены/стоимость у zcode/claude опциональны: если ни в одной ячейке
+    группы этих данных нет, суммы = None — в сводках печатается прочерк,
+    а не 0 (ноль выглядел бы как «прогон бесплатный», что неверно)."""
     groups = {}
     for r in rows:
         key = (r.get("task_id"), r.get("model"))
@@ -1068,6 +1145,11 @@ def _aggregate_batch(rows):
         scored = [r for r in grp if r.get("score") is not None
                   and r.get("status") != "error"]
         usage_rows = [r.get("tokens") or {} for r in grp]
+        tok_in = [u["input_tokens"] for u in usage_rows
+                  if u.get("input_tokens") is not None]
+        tok_out = [u["output_tokens"] for u in usage_rows
+                   if u.get("output_tokens") is not None]
+        costs = [r["cost_usd"] for r in grp if r.get("cost_usd") is not None]
         agg[key] = {
             "runs": len(grp),
             "ok": sum(1 for r in grp if r.get("status") == "ok"),
@@ -1078,9 +1160,9 @@ def _aggregate_batch(rows):
                           if scored else None),
             "hmb_sec_median": _median([r.get("hmb_sec") for r in grp]),
             "num_turns_median": _median([r.get("num_turns") for r in grp]),
-            "tokens_in_sum": sum((u.get("input_tokens") or 0) for u in usage_rows),
-            "tokens_out_sum": sum((u.get("output_tokens") or 0) for u in usage_rows),
-            "cost_sum": sum(r.get("cost_usd") or 0 for r in grp),
+            "tokens_in_sum": sum(tok_in) if tok_in else None,
+            "tokens_out_sum": sum(tok_out) if tok_out else None,
+            "cost_sum": sum(costs) if costs else None,
         }
     return agg
 
@@ -1178,10 +1260,12 @@ def write_batch_summary(bdir):
           lambda a: "—" if not a or a.get("num_turns_median") is None
           else round(float(a["num_turns_median"]), 0))
     block("токены in+out, k",
-          lambda a: "—" if not a
-          else round((a["tokens_in_sum"] + a["tokens_out_sum"]) / 1000, 1))
+          lambda a: "—" if not a or (a["tokens_in_sum"] is None
+                                     and a["tokens_out_sum"] is None)
+          else round(((a["tokens_in_sum"] or 0) + (a["tokens_out_sum"] or 0)) / 1000, 1))
     block("стоимость, $",
-          lambda a: "—" if not a else round(float(a["cost_sum"]), 4))
+          lambda a: "—" if not a or a["cost_sum"] is None
+          else round(float(a["cost_sum"]), 4))
     block("прогонов ok/timed/error",
           lambda a: "—" if not a else f"{a['ok']}/{a['timed_out']}/{a['error']}")
     for r in header_rows:

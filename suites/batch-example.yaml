@@ -3,7 +3,7 @@
 #   python -m hmb_runner run_batch --spec batch-example             # выполнять
 # Копируй под своё имя. CLI-флаги приоритетнее полей этого файла.
 
-agent: opencode            # v1 — только opencode: расход учитывается автоматически, без чекпоинтов
+agent: opencode            # opencode | claude | zcode; zcode — поле models не задают (модель из конфига ZCode, /model)
 
 # Задачи — списком или готовым набором из suites/ (одно из двух)
 tasks:
@@ -11,7 +11,9 @@ tasks:
   - xls-002-sentiment
 # suite: core
 
-# Модели в формате provider/model; id — из `opencode models`
+# Модели в формате provider/model; id — из `opencode models`.
+# Для claude — имена моделей claude (например "glm-5.3-flash[1m]").
+# Для zcode всё поле models удаляют — модель одна, из конфига ZCode (/model).
 models:
   - opencode/deepseek-v4.1-flash-free
   - opencode/big-pickle

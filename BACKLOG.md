@@ -38,6 +38,25 @@ audit.md, расход аудитора в audit.jsonl отдельно от и�
 
 # Часть 2. Сделано
 
+## ~~Batch mode: агенты claude и zcode в run_batch~~
+<details>
+2026-12-26: Суть: batch был жёстко привязан к opencode («только opencode» в
+README §4.3 и docs/batch-mode-design.md §3).<br>
+2026-12-26: Сделано: <code>run_batch --agent claude|zcode|opencode</code> и
+поле <code>agent:</code> в spec (CLI-флаг приоритетнее). claude: --models —
+имена моделей claude, round-robin; токены/cost — из result-события
+(+ факт-модель и tokens_by_model из modelUsage); cost = total_cost_usd у
+GLM условный (прайс Opus, не кредиты z.ai) — оговорка в README §4.3/§7 и
+§3/§12 дизайна. zcode: --models/models: запрещены (у headless <code>zcode -p</code>
+нет флага --model), матрица = задачи × модель из конфига ZCode × repeat,
+нет defaultModelSelection — fail fast до старта; смена моделей — отдельные
+батчи с /model между ними. Сводки переносят отсутствие токенов/cost
+прочерком (не нулём); WARNING серии называет механизм агента
+(--dangerously-skip-permissions / yolo / --auto); --resume работает для
+всех агентов (агент в batch.yaml). Проверено: sanity --all зелёный,
+dry-run claude/zcode/opencode, живая claude-ячейка и opencode-ячейка.
+</details>
+
 ## ~~Пример spec-файла серии + проверка журнала только для пишущих команд~~
 <details>
 2026-12-19: Суть: готового batch.yaml-примера в репе не было; проверка блокировки

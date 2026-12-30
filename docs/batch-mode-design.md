@@ -3,6 +3,9 @@
 > Статус: реализация завершена (2026-12-17): шаги 1–4 сделаны и проверены
 > живыми прогонами. Из плана §11 остался только контрольный прогон на
 > реальной матрице (шаг 5) — на усмотрение оператора.
+>
+> UPD 2026-12-26: `--agent` расширен на claude и zcode (§3), открытый
+> вопрос «Сравнимость с claude/zcode» закрыт (§12).
 
 ## 1. Мотивация
 
@@ -64,8 +67,10 @@ v2.4.4) весь расход прогона отдаётся самим CLI, п
 ## 3. CLI
 
 ```
-python -m hmb_runner run_batch (--suite <name|path> | --tasks <id...> | --all)
-                               --models <provider/model...>
+python -m hmb_runner run_batch (--suite <name|path> | --tasks <id...>)
+                               [--agent opencode|claude|zcode]
+                               --models <provider/model... | имя модели claude>
+                               # zcode: --models не задают (§3)
         [--repeat N] [--timeout-min N] [--no-record] [--audit]
         [--max-cost-usd X] [--dry-run] [--resume <batch-dir>]
 ```
@@ -79,7 +84,7 @@ python -m hmb_runner run_batch --spec suites/batch-2026-12-oc.yaml
 ```yaml
 # suites/batch-2026-12-oc.yaml
 name: oc-winter-matrix
-agent: opencode            # в v1 только opencode
+agent: opencode            # opencode | claude | zcode (zcode — без models:, §3)
 tasks:                     # или suite: core (имя файла из suites/)
   - xls-002-sentiment
   - code-002-chart-draw-tools-v2
@@ -92,9 +97,26 @@ audit: false               # см. §8
 max_cost_usd: 5.0          # аварийный стоп по бюджету
 ```
 
-`--agent` ограничен `opencode`: у claude/zcode расход виден только на
-дашборде провайдера, без оператора серия не измеряется (для claude возможно
-расширение позже — `usage`+`total_cost_usd` у него есть в result-событии).
+`--agent` — opencode (по умолчанию) | claude | zcode (сделано 2026-12-26).
+Расход каждой ячейки считается из её же лога сессии, чекпоинты серии
+не нужны:
+
+- **opencode** — `models` = `provider/model`, round-robin; метрики из
+  session export (§5);
+- **claude** — `models` = имена моделей claude (например
+  `glm-5.3-flash[1m]`), round-robin как у opencode; токены и `cost_usd` —
+  из result-события (`usage`, `total_cost_usd`); факт-модель и разбивка по
+  моделям — из `modelUsage` того же события. **Оговорка**: `total_cost_usd`
+  CLI считает по прайсу Anthropic (Opus) — для GLM величина **условная**,
+  к кредитам z.ai отношения не имеет (в state пишется как есть);
+- **zcode** — `models` запрещены: у headless `zcode -p` нет флага --model,
+  модель (и effort) фиксируется в конфиге ZCode
+  (`~/.zcode/v2/provider_config.json`, `defaultModelSelection`). Матрица =
+  задачи × [модель из конфига] × repeat; конфиг без модели — отказ до
+  старта (fail fast). Заявленная = конфиг на момент старта, факт — из
+  лога сессии (turn.started → modelSelection). Токены — из result-события;
+  cost zcode не отдаёт (в state/сводках прочерк). Мультимодельное сравнение
+  — отдельные батчи с переключением `/model` между ними.
 
 Матрица = задачи × модели × repeat. Порядок обхода — round-robin по моделям
 внутри каждой (repeat, задачи): дрейф условий машины во время серии
@@ -104,8 +126,9 @@ max_cost_usd: 5.0          # аварийный стоп по бюджету
 
 ## 4. Алгоритм
 
-Preflight: `check_journal_writable`, snapshot версий, проверка `opencode`
-в PATH; спецификация нормализуется в список ячеек и пишется в каталог батча
+Preflight: `check_journal_writable`, snapshot версий, проверка CLI выбранного
+агента в PATH (claude / zcode: node+ZCODE_CJS или zcode; opencode);
+спецификация нормализуется в список ячеек и пишется в каталог батча
 (§6) как `batch.yaml` — он же журнал намерения для `--resume`.
 
 Ячейка = обычный `run_cli_task`: чистый workspace, промпт, headless
@@ -331,9 +354,12 @@ summary ≈ 100; resume/budget ≈ 80.
   механизм перечисления дочерних сессий подтверждён; живой счёт токенов
   сабагентов (сравнение export родителя / шагов лога / дельта stats) —
   при контрольном батче (§11 шаг 5).
-- **Сравнимость с claude/zcode**: ячейки opencode и claude в одной матрице
-  пока не смешивать (разные механизмы учёта расхода); вопрос — расширить
-  ли batch на claude с учётом из его result-события.
+- **Сравнимость с claude/zcode**: **решено 2026-12-26** — batch расширен на
+  claude и zcode (§3): каждый агент несёт расход в своём логе сессии, ячейка
+  — тот же `run_cli_task`, чекпоинты не нужны. В одной серии харнес один
+  (ячейки разных агентов не смешиваем: у claude cost условный, у zcode cost
+  нет — прямое денежное сравнение возможно только внутри одного агента);
+  сравнение агентов — между батчами по score/времени/токенам.
 - **Параллельность ячеек** (`--parallel N`): v2; на одной машине шумит
   `hmb_sec`, journal вынужденно последовательный — ценность сомнительна.
 - **Розничная цена ячейки**: у бесплатных моделей `cost=0` — бюджетный

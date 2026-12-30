@@ -47,18 +47,22 @@ def main():
                         "той же LLM) после verify")
 
     p = sub.add_parser("run_batch", help="серия прогонов: матрица задачи × модели "
-                                         "на opencode (docs/batch-mode-design.md)")
+                                         "на opencode/claude/zcode "
+                                         "(docs/batch-mode-design.md)")
     p.add_argument("--spec", help="yaml-спецификация батча (путь или имя из suites/)")
     p.add_argument("--suite", help="набор задач: имя из suites/ или путь")
     p.add_argument("--tasks", nargs="+", help="task-id'ы ячеек")
     p.add_argument("--models", nargs="+",
-                   help="модели ячеек, provider/model (опенкоде; обязательны)")
+                   help="модели ячеек: provider/model (opencode) или имя модели "
+                        "claude (round-robin по --models; для zcode не задаются — "
+                        "модель из конфига ZCode)")
     p.add_argument("--repeat", type=int, help="прогонов на ячейку (по умолчанию 1)")
     p.add_argument("--timeout-min", type=int,
                    help="лимит ячейки в минутах (иначе time_limit_min задачи)")
     p.add_argument("--notes", help="заметка к прогонам")
-    p.add_argument("--agent", choices=["opencode"], default=None,
-                   help="харнес ячеек (v1 — только opencode: учёт расхода автоматический)")
+    p.add_argument("--agent", choices=["claude", "zcode", "opencode"], default=None,
+                   help="харнес ячеек (по умолчанию opencode; claude — модели как "
+                        "в run_cli --model; zcode — модель одна, из конфига ZCode)")
     p.add_argument("--audit", action="store_true", default=None,
                    help="этап audit после verify каждой ячейки (по умолчанию выключен; "
                         "отдельный проход по батчу — audit_batch, в планах §8)")
